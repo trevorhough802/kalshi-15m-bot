@@ -16,6 +16,8 @@ import time
 import uuid
 from urllib.parse import urlparse
 
+from . import clock
+
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
@@ -74,7 +76,7 @@ class KalshiClient:
     def _headers(self, method: str, url: str) -> dict:
         if not self.authenticated:
             return {}
-        ts = str(int(time.time() * 1000))
+        ts = str(int(clock.now() * 1000))
         path = urlparse(url).path  # includes /trade-api/v2, excludes query
         return {
             "KALSHI-ACCESS-KEY": self.key_id,
@@ -90,18 +92,28 @@ class KalshiClient:
         """Handshake headers; the signed path is /trade-api/ws/v2."""
         return self._headers("GET", self.ws_url)
 
+    def sync_clock(self) -> float:
+        """Measure the PC-vs-Kalshi clock offset; signatures and round timing use it."""
+        return clock.sync(self.session, self.base + "/exchange/status", timeout=self.timeout)
+
     def _request(self, method: str, path: str, *, params=None, json=None, auth=False,
                  session: requests.Session | None = None):
         url = self.base + path
         headers = self._headers(method, url) if auth else {}
         sess = session or self.session
+        resynced = False
         for attempt in range(3):
             r = sess.request(method, url, params=params, json=json,
-                                     headers=headers, timeout=self.timeout)
+                             headers=headers, timeout=self.timeout)
             if r.status_code == 429 and attempt < 2:
                 time.sleep(0.5 * (attempt + 1))
                 if auth:
                     headers = self._headers(method, url)
+                continue
+            if auth and r.status_code == 401 and "timestamp" in r.text and not resynced:
+                self.sync_clock()             # PC clock drifted: re-measure and sign again
+                resynced = True
+                headers = self._headers(method, url)
                 continue
             break
         if r.status_code >= 400:

@@ -24,8 +24,9 @@ from urllib.parse import parse_qs, urlparse
 
 from cryptography.hazmat.primitives import serialization
 
+from . import clock
 from . import settings as S
-from .bot import Bot
+from .bot import Bot, friendly_kalshi_error
 from .client import KalshiClient
 from .ledger import Ledger
 
@@ -163,7 +164,7 @@ class AppState:
             balance = getattr(bot, "_balance", None) if bot else None
         err, r.error = (r.error, None) if not running else (None, r.error)
         return {
-            "now": time.time(), "running": running, "stopping": running and r.stopping,
+            "now": clock.now(), "running": running, "stopping": running and r.stopping,
             "mode": mode, "error": err,
             "feed": (None if bot is None else "index" if bot.use_kalshi_ws else "coinbase"),
             "summary": {**sm, "balance": balance},
@@ -283,18 +284,20 @@ class AppState:
         if not key_id or not path:
             return {"ok": False, "error": "Enter your API key ID and import your key file first."}
         try:
-            bal = KalshiClient(env, key_id, path).balance_dollars()
-            return {"ok": True, "message": f"Connected. Balance ${bal:,.2f}"}
+            client = KalshiClient(env, key_id, path)
+            client.sync_clock()
+            bal = client.balance_dollars()
+            off = clock.offset
+            note = (f" Note: this PC's clock is {abs(off):.0f}s off; the bot corrects for it, but "
+                    "turning on 'Set time automatically' in Windows is recommended.") if abs(off) > 2 else ""
+            return {"ok": True, "message": f"Connected. Balance ${bal:,.2f}.{note}"}
         except Exception as e:
             text = str(e)
-            if "401" in text:
-                text = ("Kalshi didn't accept this key. Check the key ID, the key file, and whether "
-                        "it's a Real or Demo key.")
-            elif "403" in text:
+            if "403" in text:
                 return {"ok": True, "message": "Connected (read-only key: fine for Practice)."}
-            elif "Connection" in type(e).__name__ or "Timeout" in type(e).__name__:
-                text = "Couldn't reach Kalshi. Check your internet connection."
-            return {"ok": False, "error": text[:220]}
+            if "Connection" in type(e).__name__ or "Timeout" in type(e).__name__:
+                return {"ok": False, "error": "Couldn't reach Kalshi. Check your internet connection."}
+            return {"ok": False, "error": friendly_kalshi_error(e)[:260]}
 
     def set_detail_log(self, on: bool) -> dict:
         logging.getLogger().setLevel(logging.INFO if on else logging.WARNING)

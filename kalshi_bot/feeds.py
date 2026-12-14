@@ -23,6 +23,7 @@ from typing import Callable
 import websockets
 
 from .book import OrderBook
+from . import clock
 
 log = logging.getLogger("feeds")
 
@@ -42,7 +43,7 @@ class SpotState:
 
     def set(self, value: float, source_ts: float | None = None) -> None:
         self.value = value
-        self.ts = time.time()
+        self.ts = clock.now()
         self.source_ts = source_ts or self.ts
         self.samples.append((self.ts, value))
         sec = int(self.ts)
@@ -169,7 +170,7 @@ class KalshiWS:
                 sp.final_avg = float(fin["value"])
                 sp.final_n = int(fin.get("window_size", 0))
                 sp.final_end_ts = fin.get("window_end_ts_exclusive", 0) / 1000
-            if time.time() - sp.ts > 2.0:  # 5 Hz feed quiet: fall back to the 1 Hz value
+            if clock.now() - sp.ts > 2.0:  # 5 Hz feed quiet: fall back to the 1 Hz value
                 try:
                     v = float(json.loads(msg["data"])["value"])
                     sp.set(v, msg.get("received_at", 0) / 1000)

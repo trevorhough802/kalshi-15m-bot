@@ -9,6 +9,7 @@ import time
 
 import requests
 
+from . import clock
 from .book import OrderBook
 from .client import KalshiClient, KalshiError
 from .config import CF_INDEX, Config
@@ -20,6 +21,21 @@ from .spot import VolEstimator
 from .strategy import Exit, Quote, Signal, evaluate, evaluate_exit
 
 log = logging.getLogger("bot")
+
+
+def friendly_kalshi_error(e: Exception) -> str:
+    """Plain-English explanation of a Kalshi API error, for the app window."""
+    text = str(e)
+    if "timestamp" in text:
+        return ("Kalshi rejected the request because this PC's clock is off. Turn on 'Set time "
+                "automatically' in Windows Settings > Time & language, then press Start again.")
+    if "401" in text:
+        return ("Kalshi didn't accept your API key. Check the key ID, the key file, and whether it's "
+                "a Real or Demo key (Settings > Kalshi Account > Test Connection).")
+    if "403" in text:
+        return ("Your API key can't trade: it's read-only. Create a key with trading permission "
+                "on kalshi.com to use Real Money or Demo.")
+    return f"Kalshi returned an error: {text[:200]}"
 
 
 class SeriesState:
@@ -94,7 +110,7 @@ class Bot:
             bid, bid_sz, ask, ask_sz = book.top()
             return Quote(st.ticker, st.open_ts, st.close_ts, st.strike, bid, ask, bid_sz, ask_sz), "ok"
         q = st.rest_quote
-        if q is None or q.ticker != st.ticker or time.time() - st.rest_quote_ts > self.cfg.max_quote_age_s:
+        if q is None or q.ticker != st.ticker or clock.now() - st.rest_quote_ts > self.cfg.max_quote_age_s:
             return None, "stale REST quote"
         return q, "ok"
 
@@ -102,7 +118,7 @@ class Bot:
         """Find each series' active window via REST. In no-key mode this is also the quote feed."""
         cfg = self.cfg
         while True:
-            now = time.time()
+            now = clock.now()
             for st in self.states.values():
                 need = (st.ticker is None or now >= st.close_ts or st.strike is None
                         or not self.use_kalshi_ws
@@ -114,16 +130,16 @@ class Bot:
                 except (KalshiError, requests.RequestException) as e:
                     log.error("%s market refresh: %s", st.series, e)
                     continue
-                st.last_refresh = time.time()
+                st.last_refresh = clock.now()
                 quotes = [Quote.from_market(m) for m in markets
                           if m.get("status") in ("active", "open")]
-                quotes = [q for q in quotes if q.open_ts <= time.time() < q.close_ts]
+                quotes = [q for q in quotes if q.open_ts <= clock.now() < q.close_ts]
                 if not quotes:
                     continue
                 q = min(quotes, key=lambda x: x.close_ts)
                 new = q.ticker != st.ticker
                 st.ticker, st.open_ts, st.close_ts, st.strike = q.ticker, q.open_ts, q.close_ts, q.strike
-                st.rest_quote, st.rest_quote_ts = q, time.time()
+                st.rest_quote, st.rest_quote_ts = q, clock.now()
                 self.ticker_series[q.ticker] = st.series
                 if new:
                     log.warning("%s: new window %s strike=%s closes %s", st.series, q.ticker,
@@ -163,6 +179,15 @@ class Bot:
             except requests.RequestException as e:
                 log.debug("keep-warm: %s", e)
             await asyncio.sleep(self.cfg.keep_warm_s)
+
+    async def clock_sync_loop(self) -> None:
+        """Re-measure the PC-vs-Kalshi clock offset every 10 minutes (PC clocks drift)."""
+        while True:
+            await asyncio.sleep(600)
+            try:
+                await asyncio.to_thread(self.kalshi.sync_clock)
+            except requests.RequestException as e:
+                log.debug("clock sync: %s", e)
 
     async def heartbeat(self) -> None:
         while True:
@@ -224,13 +249,13 @@ class Bot:
     async def send_order(self, st: SeriesState, ticker: str, yes_bid_side: bool, n: int,
                          limit_yes: float, reduce_only: bool = False) -> tuple[int, float, float | None, str, float]:
         """(filled, average YES price, fee or None for 'compute it', order id, round trip ms)."""
-        t0 = time.time()
+        t0 = clock.now()
         if self.cfg.mode == "paper":
             filled, px = await self.paper_fill(st, yes_bid_side, limit_yes, n)
-            return filled, px, None, "paper", (time.time() - t0) * 1000
+            return filled, px, None, "paper", (clock.now() - t0) * 1000
         resp = await asyncio.to_thread(self.kalshi.create_order, ticker, yes_bid_side, n,
                                        limit_yes, reduce_only=reduce_only)
-        rtt = (time.time() - t0) * 1000
+        rtt = (clock.now() - t0) * 1000
         self.order_rtt_ms = rtt if self.order_rtt_ms is None else 0.8 * self.order_rtt_ms + 0.2 * rtt
         filled = int(float(resp.get("fill_count", 0)))
         px = float(resp.get("average_fill_price") or limit_yes)
@@ -239,7 +264,7 @@ class Bot:
 
     async def execute(self, st: SeriesState, q: Quote, sig: Signal, n: int, tau: float) -> int:
         cfg = self.cfg
-        spot_age_ms = (time.time() - st.spot.ts) * 1000
+        spot_age_ms = (clock.now() - st.spot.ts) * 1000
         try:
             filled, avg_yes, fee, order_id, rtt_ms = await self.send_order(
                 st, q.ticker, sig.buy_yes, n, sig.yes_price)
@@ -253,7 +278,7 @@ class Bot:
         if fee is None:
             fee = taker_fee(price, filled, cfg.fee_rate)
         self.ledger.record_trade(
-            ts=time.time(), mode=self.ledger_mode, series=st.series, ticker=q.ticker, close_ts=q.close_ts,
+            ts=clock.now(), mode=self.ledger_mode, series=st.series, ticker=q.ticker, close_ts=q.close_ts,
             buy_yes=int(sig.buy_yes), count=filled, price=price, fee=fee,
             p_model=sig.p_win if sig.buy_yes else 1 - sig.p_win,
             edge=sig.edge, tau=tau, order_id=order_id)
@@ -279,7 +304,7 @@ class Bot:
         if fee is None:
             fee = taker_fee(price, filled, cfg.fee_rate)
         done = self.ledger.record_exit(
-            ts=time.time(), mode=self.ledger_mode, series=st.series, ticker=q.ticker,
+            ts=clock.now(), mode=self.ledger_mode, series=st.series, ticker=q.ticker,
             buy_yes=int(ex.held_yes), count=filled, price=price, fee=fee, p_hold=ex.hold,
             p_hold_hi=ex.hold_hi, tau=tau, order_id=order_id)
         log.warning("[%s] SELL %d %s %s @ %.2f (fee %.2f)  worth holding %.3f (at most %.3f)  "
@@ -295,7 +320,7 @@ class Bot:
     async def settle_loop(self) -> None:
         while True:
             await asyncio.sleep(20)
-            for ticker in self.ledger.unsettled_tickers(time.time()):
+            for ticker in self.ledger.unsettled_tickers(clock.now()):
                 try:
                     m = await asyncio.to_thread(self.kalshi.market, ticker)
                 except (KalshiError, requests.RequestException) as e:
@@ -321,7 +346,7 @@ class Bot:
             avg = st.feed_final.pop(ticker, None)
             if avg is None or settle_value <= 0:
                 continue
-            bps = self.ledger.record_basis(time.time(), st.series, ticker, avg, settle_value)
+            bps = self.ledger.record_basis(clock.now(), st.series, ticker, avg, settle_value)
             st.basis = self.ledger.basis_stats(st.series)
             mean, sd, n = st.basis
             log.info("%s feed gap %+.2f bps (learned: %+.2f +/- %.2f bps over %d rounds)",
@@ -369,8 +394,8 @@ class Bot:
     def status(self, st: SeriesState, msg: str, reason: str, kind: str = "wait",
                data: dict | None = None) -> None:
         """Record the latest decision for the GUI (plain English) and the log (terse)."""
-        st.view = {**(data or {}), "reason": reason, "kind": kind, "ts": time.time()}
-        now = time.time()
+        st.view = {**(data or {}), "reason": reason, "kind": kind, "ts": clock.now()}
+        now = clock.now()
         if now - st.last_status_log >= self.cfg.status_log_interval_s:
             st.last_status_log = now
             log.info(msg)
@@ -380,11 +405,11 @@ class Bot:
         while True:
             await st.wake.wait()
             st.wake.clear()
-            wait = cfg.min_eval_interval_s - (time.time() - st.last_eval)
+            wait = cfg.min_eval_interval_s - (clock.now() - st.last_eval)
             if wait > 0:
                 await asyncio.sleep(wait)
                 st.wake.clear()
-            st.last_eval = now = time.time()
+            st.last_eval = now = clock.now()
             try:
                 await self.evaluate_once(st, now)
             except Exception as e:  # keep the series alive whatever happens
@@ -528,7 +553,12 @@ class Bot:
             else "Coinbase WebSocket spot + Kalshi REST quotes (no API key)"
         log.warning("Starting %s mode on Kalshi %s; series: %s; feed: %s; db: %s",
                     cfg.mode.upper(), cfg.env, ", ".join(cfg.series), feed, cfg.db_path)
-        tasks = [self.refresh_markets(), self.refresh_vol(), self.settle_loop(), self.heartbeat()]
+        try:
+            await asyncio.to_thread(self.kalshi.sync_clock)
+        except requests.RequestException as e:
+            log.error("Couldn't check Kalshi's clock (%s); using this PC's clock.", e)
+        tasks = [self.refresh_markets(), self.refresh_vol(), self.settle_loop(), self.heartbeat(),
+                 self.clock_sync_loop()]
         tasks += [self.evaluator(st) for st in self.states.values()]
         if self.use_kalshi_ws:
             self.ws = KalshiWS(self.kalshi, {s: CF_INDEX[s] for s in self.states},
@@ -541,7 +571,12 @@ class Bot:
                                     self.on_update).run())
         if cfg.mode == "live":
             tasks.append(self.keep_warm())
-            self._balance = await asyncio.to_thread(self.kalshi.balance_dollars)
+            try:
+                self._balance = await asyncio.to_thread(self.kalshi.balance_dollars)
+            except KalshiError as e:
+                raise SystemExit(friendly_kalshi_error(e)) from None
+            except requests.RequestException:
+                raise SystemExit("Couldn't reach Kalshi. Check your internet connection and press Start again.") from None
             log.warning("LIVE: real orders will be sent. Balance $%.2f. Create a file named "
                         "'%s' to stop new entries.", self._balance, cfg.kill_switch_file)
             tasks.append(self.refresh_balance())

@@ -8,6 +8,7 @@ We subscribe with use_yes_price=true, so both sides are quoted in YES prices:
 from __future__ import annotations
 
 import time
+from . import clock
 
 
 def _p(x) -> float:
@@ -27,7 +28,7 @@ class OrderBook:
         self.yes = {_p(p): float(s) for p, s in msg.get("yes_dollars_fp") or []}
         self.no = {_p(p): float(s) for p, s in msg.get("no_dollars_fp") or []}
         self.ready = True
-        self.updated = time.time()
+        self.updated = clock.now()
 
     def apply_delta(self, msg: dict) -> None:
         book = self.yes if msg["side"] == "yes" else self.no
@@ -37,7 +38,7 @@ class OrderBook:
             book.pop(p, None)
         else:
             book[p] = size
-        self.updated = time.time()
+        self.updated = clock.now()
 
     def top(self) -> tuple[float, float, float, float]:
         """(yes_bid, yes_bid_size, yes_ask, yes_ask_size); zeros when a side is empty."""
