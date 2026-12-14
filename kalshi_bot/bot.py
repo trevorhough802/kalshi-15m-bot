@@ -15,6 +15,7 @@ from .client import KalshiClient, KalshiError
 from .config import CF_INDEX, Config
 from .feeds import CoinbaseWS, KalshiWS, SpotState
 from .guards import jump_z, quiet_reason, realized_sigma
+from .learner import LEDGER_GROUP, Learner
 from .ledger import Ledger, utc_day_start
 from .model import AVG_WINDOW_S, prob_yes, taker_fee
 from .spot import VolEstimator
@@ -85,6 +86,8 @@ class Bot:
         self.order_rtt_ms: float | None = None
         for st in self.states.values():
             st.basis = self.ledger.basis_stats(st.series)
+        self.learner = Learner(cfg.db_path, LEDGER_GROUP.get(self.ledger_mode, "pooled"))
+        self._learn_wake: asyncio.Event | None = None
 
     # ------------------------------------------------------------- plumbing
     def on_update(self, series: str) -> None:
@@ -343,6 +346,35 @@ class Bot:
                                     t["count"] - t["closed"])
                     self.books.pop(ticker, None)
                     self.learn_basis(ticker, m)
+                    if self._learn_wake is not None:
+                        self._learn_wake.set()
+
+    async def learn_loop(self) -> None:
+        """Self-learning: refit within seconds of each settled round (and catch up on history)."""
+        was = self.learner.active
+        while True:
+            try:
+                await asyncio.wait_for(self._learn_wake.wait(), timeout=15)
+            except asyncio.TimeoutError:
+                pass
+            self._learn_wake.clear()
+            try:
+                added = await asyncio.to_thread(self.learner.update, 20.0)
+            except Exception as e:     # never let learning stop trading
+                log.error("Self-learning update failed: %s", e)
+                continue
+            st = self.learner.status
+            if added:
+                log.info("Self-learning: learned from %d new round(s); %d rounds of evidence", added,
+                         st.get("total_rounds", 0))
+            if self.learner.active != was:
+                was = self.learner.active
+                if was:
+                    log.warning("Self-learning switched ON: it beat the raw model on %d unseen rounds "
+                                "(%.1f%% more accurate).", st["rounds"], 100 * (st.get("gain") or 0))
+                else:
+                    log.warning("Self-learning switched OFF: it is no longer clearly more accurate "
+                                "than the raw model, so the bot uses the raw model.")
 
     def learn_basis(self, ticker: str, m: dict) -> None:
         """No-key mode: compare our feed's final-minute average with the official settlement value."""
@@ -455,7 +487,9 @@ class Bot:
         bias_bps, basis = self.feed_adjustment(st)
         spot_m = spot / (1 + bias_bps * 1e-4)
         realized_m = realized / (1 + bias_bps * 1e-4) if realized is not None else None
-        p = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n)
+        p_raw = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n)
+        learn = self.learner.adjust if cfg.self_learn else (lambda x, _b, _a: x)
+        p = learn(p_raw, q.yes_bid, q.yes_ask)
         data = {**base, "spot": spot, "p": p}
 
         fmt = (lambda x: f"{x:,.2f}") if spot >= 100 else (lambda x: f"{x:.4f}")
@@ -472,13 +506,14 @@ class Bot:
             st.last_snapshot[q.ticker] = now
             self.ledger.record_snapshot(
                 ts=now, mode=self.ledger_mode, series=st.series, ticker=q.ticker, close_ts=q.close_ts, tau=tau,
-                spot=spot, strike=q.strike, sigma=sigma, p_model=p,
+                spot=spot, strike=q.strike, sigma=sigma, p_model=p, p_raw=p_raw,
                 yes_bid=q.yes_bid, yes_ask=q.yes_ask)
 
         # ---- early exit: sell a held position when the bid beats the model's value of holding
         held_n, held_dir, _ = self.ledger.holding(q.ticker, self.ledger_mode)
         if held_n and cfg.early_exit and tau > cfg.exit_min_tau_s and not (tau <= AVG_WINDOW_S and realized is None):
-            scen = [prob_yes(spot_m, q.strike, tau, sigma * k, realized_m, basis * b, realized_n)
+            scen = [learn(prob_yes(spot_m, q.strike, tau, sigma * k, realized_m, basis * b, realized_n),
+                          q.yes_bid, q.yes_ask)
                     for k in (cfg.exit_vol_lo, 1.0, cfg.exit_vol_hi) for b in (1.0, cfg.exit_basis_mult)]
             ex, verdict = evaluate_exit(q, bool(held_dir), p, scen, cfg)
             if ex is not None:
@@ -560,6 +595,8 @@ class Bot:
         cfg = self.cfg
         self._loop = asyncio.get_running_loop()
         self._stop = asyncio.Event()
+        self._learn_wake = asyncio.Event()
+        self._learn_wake.set()           # catch up on rounds finished while the bot was off
         feed = "Kalshi WebSocket (order book + CF Benchmarks index)" if self.use_kalshi_ws \
             else "Coinbase WebSocket spot + Kalshi REST quotes (no API key)"
         log.warning("Starting %s mode on Kalshi %s; series: %s; feed: %s; db: %s",
@@ -568,7 +605,7 @@ class Bot:
             await asyncio.to_thread(self.kalshi.sync_clock)
         except requests.RequestException as e:
             log.error("Couldn't check Kalshi's clock (%s); using this PC's clock.", e)
-        tasks = [self.refresh_markets(), self.refresh_vol(), self.settle_loop(), self.heartbeat(),
+        tasks = [self.refresh_markets(), self.refresh_vol(), self.settle_loop(), self.learn_loop(), self.heartbeat(),
                  self.clock_sync_loop()]
         tasks += [self.evaluator(st) for st in self.states.values()]
         if self.use_kalshi_ws:

@@ -112,6 +112,19 @@ market's Brier score over a few hundred windows, there is no edge. Don't go live
 | no trading | first 60 s (strike forming), last 20 s |
 | price band | 5¢–95¢, spread ≤ 6¢ |
 
+## Self-learning
+
+While the app runs, `kalshi_bot/learner.py` fits a 3-number correction on top of the price model,
+`p = sigmoid(a + b*logit(p_model) + c*logit(market_mid))`, from the bot's own settled rounds
+(recent rounds weigh more; 7-day half-life). It is refitted within seconds of every result.
+
+Each finished round is first scored with the correction as it was *before* that result was known,
+then added to the training data, so the evidence is out-of-sample. The bot only uses the corrected
+probability once, over the latest 400 such rounds (at least 50), it beats the raw model with 95%
+confidence (clustered by 15-minute window); otherwise, or if it stops beating the raw model, the
+bot uses the raw model. Turn it off in Settings (`self_learn`). Practice and Real Money learn
+together; Demo learns separately. Snapshots store both `p_raw` (model) and `p_model` (used).
+
 ## Early exits
 
 The bot can sell a bet before the round ends. There's no profit target to set. A contract you

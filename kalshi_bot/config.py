@@ -80,6 +80,10 @@ class Config:
     paper_latency_ms: float = 150.0        # simulated order round trip; prices are re-checked after it
     paper_fill_ratio: float = 0.75         # share of the displayed size we assume we'd actually get
 
+    # --- self-learning: a small correction fitted on settled rounds, refitted after every round;
+    #     used only once it has proven more accurate than the raw model on rounds it hadn't seen
+    self_learn: bool = True
+
     # --- price-feed gap learning (no-key mode): Coinbase vs. the settlement index
     learn_basis: bool = True
     basis_prior_n: float = 10.0            # settlements before the learned gap gets half the weight

@@ -31,6 +31,7 @@ from .datadir import data_dir, migrate
 from .updater import CHECK_EVERY_S, Updater, cleanup_old
 from .bot import Bot, friendly_kalshi_error
 from .client import KalshiClient
+from .learner import GROUPS, LEDGER_GROUP, Learner
 from .ledger import Ledger
 
 DB_PATH = "bot.db"
@@ -131,6 +132,7 @@ class AppState:
         self.started = time.time()
         self._bal_cache: dict[str, tuple[float, float | None]] = {}
         self._bal_pending: set[str] = set()
+        self.learners: dict[str, Learner] = {}
         self._acc_cache: dict[tuple, tuple] = {}
         self._stopped_settle_next: dict[str, float] = {}
         self._stopped_settle_tries: dict[str, int] = {}
@@ -155,6 +157,25 @@ class AppState:
                 self.settle_while_stopped()
             except Exception as e:
                 log.debug("scoring while stopped failed: %s", e)
+            try:
+                self.learn_while_stopped()
+            except Exception as e:
+                log.debug("self-learning while stopped failed: %s", e)
+
+    def learn_while_stopped(self) -> None:
+        """Keep learning from finished rounds while the bot is stopped (the bot does it while running)."""
+        if not self.learners:
+            self.learners = {g: Learner(DB_PATH, g) for g in GROUPS}
+        if self.runner.running:
+            return
+        for lr in self.learners.values():
+            lr.update(20.0)
+
+    def learning(self, lmode: str, bot) -> dict | None:
+        lr = bot.learner if bot is not None else self.learners.get(LEDGER_GROUP.get(lmode, "pooled"))
+        if lr is None:
+            return None
+        return {**lr.status, "enabled": bool(self.settings.get("self_learn", True))}
 
     def update_loop(self) -> None:
         """Check at launch and every 6 hours. Installs by itself only right after launch,
@@ -254,6 +275,7 @@ class AppState:
             "summary": {**sm, "balance": balance},
             "cards": cards,
             "verdict": {**cal, "target": VERDICT_TARGET, "min": VERDICT_MIN},
+            "learning": self.learning(lmode, bot),
             "log": self.logbuf.since(since),
             "detail_log": logging.getLogger().level <= logging.INFO,
             "update": self.updater.view(),
@@ -421,6 +443,8 @@ class AppState:
             s["auto_update"] = bool(form["auto_update"])
         if "early_exit" in form:
             s["early_exit"] = bool(form["early_exit"])
+        if "self_learn" in form:
+            s["self_learn"] = bool(form["self_learn"])
         if "quiet_times_et" in form:
             times = [t.strip() for t in str(form["quiet_times_et"]).split(",") if t.strip()]
             ok = all(len(t.split(":")) == 2 and all(x.isdigit() for x in t.split(":"))

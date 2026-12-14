@@ -55,8 +55,12 @@ class Ledger:
             if name not in cols:
                 self.db.execute(f"ALTER TABLE trades ADD COLUMN {name} {decl}")
         # which mode recorded each model measurement (older rows were Practice)
-        if "mode" not in {r[1] for r in self.db.execute("PRAGMA table_info(snapshots)")}:
+        snap_cols = {r[1] for r in self.db.execute("PRAGMA table_info(snapshots)")}
+        if "mode" not in snap_cols:
             self.db.execute("ALTER TABLE snapshots ADD COLUMN mode TEXT")
+        # p_model is the probability the bot used; p_raw is the physics model before self-learning
+        if "p_raw" not in snap_cols:
+            self.db.execute("ALTER TABLE snapshots ADD COLUMN p_raw REAL")
         if not self.db.execute("SELECT 1 FROM round_scores LIMIT 1").fetchone():
             self._score_rounds("result IN ('yes','no')", ())          # one-time backfill
         self.db.commit()

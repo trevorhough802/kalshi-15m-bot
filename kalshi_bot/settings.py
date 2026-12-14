@@ -59,6 +59,7 @@ DEFAULTS = {
     **PRESETS["Balanced"],
     **{name: getattr(Config(), name) for name, *_ in ADVANCED},
     "early_exit": True,
+    "self_learn": True,
     "quiet_times_et": "08:30",
     "auto_update": True,
     "first_run": True,
@@ -116,7 +117,7 @@ def to_config(s: dict) -> Config:
         cur = getattr(cfg, f.name)
         if f.name in s and isinstance(cur, (int, float)) and not isinstance(cur, bool):
             setattr(cfg, f.name, type(cur)(s[f.name]))
-        elif f.name in ("early_exit", "quiet_times_et") and f.name in s:
+        elif f.name in ("early_exit", "self_learn", "quiet_times_et") and f.name in s:
             setattr(cfg, f.name, type(cur)(s[f.name]))
     if mode == "practice":
         cfg.mode, cfg.env = "paper", "prod"

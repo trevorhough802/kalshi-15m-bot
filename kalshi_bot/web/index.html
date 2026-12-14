@@ -275,6 +275,13 @@ td.r,th.r{text-align:right}
 .verdict-chip{font-size:12px;font-weight:600;padding:2px 9px;border-radius:980px;white-space:nowrap}
 .verdict-chip.good{background:var(--green-tint);color:var(--green)} .verdict-chip.bad{background:var(--red-tint);color:var(--red)}
 .verdict-chip.wait{background:var(--sunken);color:var(--text-2)}
+.learn{display:flex;align-items:flex-start;gap:16px;padding:16px 18px}
+.learn .lt{flex:1;min-width:0}
+.learn .lt b{font-weight:600}
+.learn .lt p{margin:4px 0 0;color:var(--text-2);font-size:13px;line-height:1.5}
+.learn .lnum{text-align:right;white-space:nowrap}
+.learn .lnum .v{font-family:var(--font-display);font-size:22px;font-weight:650;letter-spacing:-.02em}
+.learn .lnum .f{font-size:12px;color:var(--text-3)}
 .acc-meta{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12.5px;color:var(--text-2);margin:-6px 2px 14px}
 .metric{background:var(--surface);border-radius:var(--r);box-shadow:var(--shadow);padding:18px 20px}
 .metric .lbl{font-size:12.5px;color:var(--text-2);font-weight:500}
@@ -470,6 +477,10 @@ td.r,th.r{text-align:right}
             <div class="val num" id="mExp">-</div><div class="foot" id="mExpF">&nbsp;</div></div>
         </div>
         <div class="panel" style="margin-bottom:16px">
+          <div class="panel-h"><div><div class="t">Self-learning</div><div class="s">A small correction learned from every finished round, refitted within seconds of each result.</div></div><span id="learnChip" style="margin-left:auto"></span></div>
+          <div class="learn" id="learnBody"></div>
+        </div>
+        <div class="panel" style="margin-bottom:16px">
           <div class="panel-h"><div><div class="t">Edge over time</div><div class="s">The bot's edge as rounds are added (running average). Above the line, the bot is more accurate than the market.</div></div></div>
           <div class="chart-wrap" id="accChart"></div>
         </div>
@@ -522,6 +533,8 @@ td.r,th.r{text-align:right}
             <li><b>Fee</b>: Kalshi charges about 0.07 × price × (1 − price) per contract, at most about 2¢.</li>
             <li><b>Spread</b>: the gap between the best buy and best sell price.</li>
           </ul>
+          <h2>Self-learning</h2>
+          <p>After every round, the bot learns a small correction to its estimates from how its past estimates turned out, and how the market priced them. It only uses the correction after it has proven more accurate on rounds it hadn't seen yet, and stops using it if that stops being true. The <b>Is It Working?</b> page shows its progress. Learning can make estimates more accurate, but it can't guarantee profits.</p>
           <h2>An honest word</h2>
           <p>Short-term crypto prediction markets are competitive, and most automated strategies don't make money after fees. This app is built to help you find out <b>safely</b> whether this one does. Trust the <b>Is It Working?</b> page over a lucky day.</p>
           <h2>Your files</h2>
@@ -873,6 +886,7 @@ async function poll(){
   const badge = $("#betsBadge"); badge.hidden = !sm.open; badge.textContent = sm.open;
   st.cards.forEach(updateCard);
   renderVerdict(st.verdict, sm);
+  renderLearning(st.learning);
   renderLog(st.log);
   $("#detailLog").checked = st.detail_log;
   if ($("#page-bets").classList.contains("active")) loadBets(false);
@@ -1070,6 +1084,32 @@ function renderVerdict(v, sm){
   $("#accTime").innerHTML = table(v.by_time.filter(r => r.rounds), "Time left");
   $("#accCoin").innerHTML = table(v.by_coin.map(r => ({...r, label: `<span class="mini-coin" style="background:${COIN[r.series]?.bg || "#888"}">${COIN[r.series]?.g || "?"}</span>${SYM[r.series] || esc(r.series)}`})), "Coin");
 }
+function renderLearning(L){
+  const chip = $("#learnChip"), body = $("#learnBody");
+  if (!L) { chip.innerHTML = ""; body.innerHTML = `<div class="lt"><p>Starting up...</p></div>`; return; }
+  const pct = L.gain != null ? (L.gain * 100) : null, R = L.rounds || 0;
+  const ci = L.se != null && L.raw ? 196 * L.se / L.raw : null;
+  const ago = L.updated ? Math.max(0, Math.round((Date.now() / 1000 - L.updated) / 60)) : null;
+  const when = ago == null ? "" : ` Last learned ${ago < 1 ? "just now" : ago < 90 ? ago + " min ago" : Math.round(ago / 60) + " h ago"}.`;
+  let k, lbl, text;
+  if (!L.enabled) {
+    k = "wait"; lbl = "Turned off";
+    text = "Turned off in Settings. The bot uses its price model as is. It still learns in the background, so you can see whether turning it on would help.";
+  } else if (L.active) {
+    k = "good"; lbl = "In use";
+    text = `On rounds it hadn't seen yet, the corrected estimates were ${pct.toFixed(1)}% more accurate than the raw model, too much to be luck (95% confidence). The bot uses them now. If that stops being true, it switches itself back off.`;
+  } else if (R < L.min) {
+    k = "wait"; lbl = "Learning";
+    text = `Tested on ${R} of the ${L.min} unseen rounds it needs before it may be used. Until it proves itself, the bot uses the raw model.`;
+  } else {
+    k = "wait"; lbl = "Not used yet";
+    text = `On the latest ${R} unseen rounds it was ${pct == null ? "about as accurate as" : pct >= 0 ? pct.toFixed(1) + "% more accurate than" : (-pct).toFixed(1) + "% less accurate than"} the raw model, which isn't clearly better, so the bot keeps using the raw model. It keeps learning and tests itself on every new round.`;
+  }
+  chip.innerHTML = `<span class="verdict-chip ${k}">${lbl}</span>`;
+  body.innerHTML = `<div class="lt"><p style="margin:0">${text}${when}</p></div>` +
+    `<div class="lnum"><div class="v ${pct == null ? "" : pct >= 0 ? "pos" : "neg"}">${pct == null ? "–" : (pct >= 0 ? "+" : "") + pct.toFixed(1) + "%"}</div>` +
+    `<div class="f">${ci != null ? `±${ci.toFixed(1)}% · ` : ""}${R} unseen rounds</div></div>`;
+}
 function renderAccChart(v){
   const box = $("#accChart"), t = v.trend || [];
   if (t.length < 2 || !v.market) {
@@ -1155,6 +1195,8 @@ function renderSettings(){
     <div class="group">
       <div class="srow"><div class="lab"><b>Sell early when it pays more</b><span>The bot sells a bet before the round ends whenever the market pays more than the bet is worth, even under the model's most optimistic assumptions. No target to set.</span></div>
         <label class="switch"><input type="checkbox" id="f-early_exit" ${d.early_exit ? "checked" : ""}><i></i></label></div>
+      <div class="srow"><div class="lab"><b>Self-learning</b><span>The bot learns a small correction from every finished round and uses it only once it has proven more accurate on rounds it hadn't seen. The Is It Working page shows how it's doing.</span></div>
+        <label class="switch"><input type="checkbox" id="f-self_learn" ${d.self_learn !== false ? "checked" : ""}><i></i></label></div>
       <div class="srow"><div class="lab"><b>Pause around US news</b><span>No new bets from 2 minutes before to 10 minutes after these weekday times (US Eastern), e.g. 08:30 for CPI and jobs reports. Leave empty to turn off.</span></div>
         <input class="field" id="f-quiet" style="width:130px" value="${esc(d.quiet_times_et || "")}" placeholder="08:30"></div>
     </div>
@@ -1180,6 +1222,7 @@ function renderSettings(){
   segSet($("#presetSeg"), "p", preset);
   $("#f-key_id").oninput = e => { draft.key_id = e.target.value; dirty(); };
   $("#f-early_exit").onchange = e => { draft.early_exit = e.target.checked; dirty(); };
+  $("#f-self_learn").onchange = e => { draft.self_learn = e.target.checked; dirty(); };
   $("#f-auto_update").onchange = e => { draft.auto_update = e.target.checked; dirty(); };
   $("#upBtn").onclick = updateAction;
   $("#f-quiet").oninput = e => { draft.quiet_times_et = e.target.value; dirty(); };
@@ -1196,7 +1239,7 @@ function renderSettings(){
   $("#testConn").onclick = testConn;
 }
 function isDirty(){
-  const keys = ["key_id","key_env","coins","early_exit","quiet_times_et","auto_update","max_cost_per_market","max_cost_per_window","daily_loss_limit","paper_bankroll","kelly_fraction", ...settings.advanced.map(a => a.name)];
+  const keys = ["key_id","key_env","coins","early_exit","self_learn","quiet_times_et","auto_update","max_cost_per_market","max_cost_per_window","daily_loss_limit","paper_bankroll","kelly_fraction", ...settings.advanced.map(a => a.name)];
   return keys.some(k => JSON.stringify(draft[k]) !== JSON.stringify(settings[k]));
 }
 function dirty(){ $("#savebar").classList.toggle("show", isDirty()); }
