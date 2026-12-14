@@ -19,6 +19,15 @@ CREATE TABLE IF NOT EXISTS snapshots (
     spot REAL, strike REAL, sigma REAL, p_model REAL,
     yes_bid REAL, yes_ask REAL, result TEXT
 );
+CREATE TABLE IF NOT EXISTS exits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL, mode TEXT, series TEXT, ticker TEXT, buy_yes INTEGER,
+    count INTEGER, price REAL, fee REAL, p_hold REAL, p_hold_hi REAL, tau REAL, order_id TEXT
+);
+CREATE TABLE IF NOT EXISTS basis (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL, series TEXT, ticker TEXT UNIQUE, feed_avg REAL, settle_value REAL, bps REAL
+);
 CREATE INDEX IF NOT EXISTS ix_trades_ticker ON trades(ticker);
 CREATE INDEX IF NOT EXISTS ix_snap_ticker ON snapshots(ticker);
 """
@@ -34,6 +43,12 @@ class Ledger:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(trades)")}
+        # closed: contracts sold early; exit_proceeds: cash from those sales after fees
+        for name, decl in (("closed", "INTEGER DEFAULT 0"), ("exit_proceeds", "REAL DEFAULT 0")):
+            if name not in cols:
+                self.db.execute(f"ALTER TABLE trades ADD COLUMN {name} {decl}")
+        self.db.commit()
 
     # ---------------------------------------------------------------- writes
     def record_trade(self, **t) -> None:
@@ -61,7 +76,8 @@ class Ledger:
             "SELECT * FROM trades WHERE ticker=? AND status='open'", (ticker,)).fetchall()
         for t in trades:
             won = (result == "yes") == bool(t["buy_yes"])
-            pnl = (t["count"] if won else 0.0) - t["count"] * t["price"] - t["fee"]
+            held = t["count"] - t["closed"]
+            pnl = t["exit_proceeds"] + (held if won else 0.0) - t["count"] * t["price"] - t["fee"]
             self.db.execute("UPDATE trades SET status='settled', result=?, pnl=? WHERE id=?",
                             (result, pnl, t["id"]))
         self.db.execute("UPDATE snapshots SET result=? WHERE ticker=? AND result IS NULL",
@@ -69,13 +85,74 @@ class Ledger:
         self.db.commit()
         return trades
 
+    def record_exit(self, *, ts: float, mode: str, series: str, ticker: str, buy_yes: int,
+                    count: int, price: float, fee: float, p_hold: float, p_hold_hi: float,
+                    tau: float, order_id: str) -> list[dict]:
+        """Book an early sale of `count` contracts, oldest entries first.
+
+        Returns the entries that are now fully sold, with their final P&L.
+        """
+        self.db.execute(
+            "INSERT INTO exits (ts,mode,series,ticker,buy_yes,count,price,fee,p_hold,p_hold_hi,tau,order_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (ts, mode, series, ticker, buy_yes, count, price, fee, p_hold, p_hold_hi, tau, order_id))
+        rows = self.db.execute(
+            "SELECT * FROM trades WHERE ticker=? AND mode=? AND buy_yes=? AND status='open' "
+            "AND count>closed ORDER BY ts", (ticker, mode, buy_yes)).fetchall()
+        left, done = count, []
+        for t in rows:
+            if left <= 0:
+                break
+            k = min(left, t["count"] - t["closed"])
+            left -= k
+            closed = t["closed"] + k
+            proceeds = t["exit_proceeds"] + k * price - fee * k / count
+            if closed >= t["count"]:
+                pnl = proceeds - t["count"] * t["price"] - t["fee"]
+                self.db.execute("UPDATE trades SET closed=?, exit_proceeds=?, status='settled', "
+                                "result='sold', pnl=? WHERE id=?", (closed, proceeds, pnl, t["id"]))
+                done.append({**dict(t), "pnl": pnl})
+            else:
+                self.db.execute("UPDATE trades SET closed=?, exit_proceeds=? WHERE id=?",
+                                (closed, proceeds, t["id"]))
+        self.db.commit()
+        return done
+
+    def record_basis(self, ts: float, series: str, ticker: str, feed_avg: float,
+                     settle_value: float) -> float:
+        bps = (feed_avg - settle_value) / settle_value * 1e4
+        self.db.execute("INSERT OR IGNORE INTO basis (ts,series,ticker,feed_avg,settle_value,bps) "
+                        "VALUES (?,?,?,?,?,?)", (ts, series, ticker, feed_avg, settle_value, bps))
+        self.db.commit()
+        return bps
+
+    def basis_stats(self, series: str, last_n: int = 100) -> tuple[float, float, int]:
+        """(mean, standard deviation, count) of the feed-vs-settlement gap in bps."""
+        rows = [r[0] for r in self.db.execute(
+            "SELECT bps FROM basis WHERE series=? ORDER BY ts DESC LIMIT ?", (series, last_n))]
+        if not rows:
+            return 0.0, 0.0, 0
+        mean = sum(rows) / len(rows)
+        var = sum((x - mean) ** 2 for x in rows) / max(len(rows) - 1, 1)
+        return mean, var ** 0.5, len(rows)
+
     # ----------------------------------------------------------------- reads
     def market_exposure(self, ticker: str) -> tuple[float, int, float, int | None]:
-        """(cost, entries, last_entry_ts, direction: 1 yes / 0 no / None)."""
+        """(cost, entries, last_entry_ts, direction still held: 1 yes / 0 no / None)."""
         r = self.db.execute(
-            "SELECT COALESCE(SUM(count*price+fee),0), COUNT(*), COALESCE(MAX(ts),0), "
-            "MAX(buy_yes) FROM trades WHERE ticker=?", (ticker,)).fetchone()
-        return r[0], r[1], r[2], r[3]
+            "SELECT COALESCE(SUM(count*price+fee),0), COUNT(*), COALESCE(MAX(ts),0) "
+            "FROM trades WHERE ticker=?", (ticker,)).fetchone()
+        d = self.db.execute("SELECT MAX(buy_yes) FROM trades WHERE ticker=? AND status='open' "
+                            "AND count>closed", (ticker,)).fetchone()[0]
+        return r[0], r[1], r[2], d
+
+    def holding(self, ticker: str, mode: str) -> tuple[int, int | None, float]:
+        """(contracts still held, 1 yes / 0 no / None, their cost incl. entry fees)."""
+        r = self.db.execute(
+            "SELECT COALESCE(SUM(count-closed),0), MAX(buy_yes), "
+            "COALESCE(SUM((count-closed)*(price+fee*1.0/count)),0) FROM trades "
+            "WHERE ticker=? AND mode=? AND status='open' AND count>closed", (ticker, mode)).fetchone()
+        return int(r[0]), r[1], r[2]
 
     def window_cost(self, close_ts: float) -> float:
         return self.db.execute(
@@ -89,8 +166,8 @@ class Ledger:
 
     def open_cost(self, mode: str) -> float:
         return self.db.execute(
-            "SELECT COALESCE(SUM(count*price+fee),0) FROM trades WHERE status='open' AND mode=?",
-            (mode,)).fetchone()[0]
+            "SELECT COALESCE(SUM(count*price+fee-exit_proceeds),0) FROM trades "
+            "WHERE status='open' AND mode=?", (mode,)).fetchone()[0]
 
     def total_realized(self, mode: str) -> float:
         return self.db.execute(
@@ -144,13 +221,17 @@ class Ledger:
             "SELECT COUNT(*), COALESCE(SUM(pnl),0), COALESCE(SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END),0) "
             "FROM trades WHERE status='settled' AND mode=?", (mode,)).fetchone()
         o = self.db.execute(
-            "SELECT COUNT(*), COALESCE(SUM(count*price+fee),0) FROM trades "
+            "SELECT COUNT(*), COALESCE(SUM(count*price+fee-exit_proceeds),0) FROM trades "
             "WHERE status='open' AND mode=?", (mode,)).fetchone()
+        x = self.db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(pnl),0) FROM trades WHERE result='sold' AND mode=?",
+            (mode,)).fetchone()
         exp = self.db.execute(
             "SELECT COALESCE(SUM(count*(CASE WHEN buy_yes=1 THEN p_model ELSE 1-p_model END)"
             " - count*price - fee),0) FROM trades WHERE status='settled' AND mode=?",
             (mode,)).fetchone()[0]
         return {"settled": r[0], "pnl": r[1], "wins": r[2], "open": o[0], "open_cost": o[1],
+                "sold_early": x[0], "sold_early_pnl": x[1],
                 "today": self.realized_pnl_since(utc_day_start(), mode), "expected": exp}
 
     def recent_trades(self, mode: str, limit: int = 300) -> list[sqlite3.Row]:
@@ -158,11 +239,14 @@ class Ledger:
             "SELECT * FROM trades WHERE mode=? ORDER BY ts DESC LIMIT ?", (mode, limit)).fetchall()
 
     def position(self, ticker: str, mode: str) -> tuple[int, int | None, float]:
-        """(contracts, 1=UP/0=DOWN/None, total cost) held in a market."""
-        r = self.db.execute(
-            "SELECT COALESCE(SUM(count),0), MAX(buy_yes), COALESCE(SUM(count*price+fee),0) "
-            "FROM trades WHERE ticker=? AND mode=?", (ticker, mode)).fetchone()
-        return int(r[0]), r[1], r[2]
+        """(contracts still held, 1=UP/0=DOWN/None, their cost) in a market."""
+        return self.holding(ticker, mode)
+
+    def sold_in(self, ticker: str, mode: str) -> tuple[int, float]:
+        """(contracts sold early, cash received) in a market."""
+        r = self.db.execute("SELECT COALESCE(SUM(count),0), COALESCE(SUM(count*price-fee),0) "
+                            "FROM exits WHERE ticker=? AND mode=?", (ticker, mode)).fetchone()
+        return int(r[0]), r[1]
 
     def calibration(self) -> dict:
         rows = self.db.execute(

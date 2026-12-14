@@ -514,6 +514,7 @@ const fmtMoney = (x, sign) => {
 };
 const fmtPrice = x => x >= 100 ? "$" + x.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2})
                                 : "$" + x.toFixed(4);
+const esc = (t) => String(t).replace(/[&"<>]/g, c => ({"&":"&amp;","\"":"&quot;","<":"&lt;",">":"&gt;"})[c]);
 const cls = (x) => x > 0.004 ? "pos" : x < -0.004 ? "neg" : "";
 
 let S = null;            // last state
@@ -695,7 +696,8 @@ function updateCard(c){
   const pos = q(".position");
   if (c.pos) {
     pos.classList.add("has");
-    q(".position span").innerHTML = `Your bet: <b>${c.pos.n} × ${c.pos.up ? "UP" : "DOWN"}</b> · cost ${fmtMoney(c.pos.cost)} · pays ${fmtMoney(c.pos.n)} if right`;
+    const h = c.hold ? ` · sell now ${Math.round(c.hold.sell*100)}¢ vs keep ${Math.round(c.hold.keep*100)}¢` : "";
+    q(".position span").innerHTML = `Your bet: <b>${c.pos.n} × ${c.pos.up ? "UP" : "DOWN"}</b> · cost ${fmtMoney(c.pos.cost)} · pays ${fmtMoney(c.pos.n)} if right${h}`;
   } else { pos.classList.remove("has"); q(".position span").textContent = "No bet this round"; }
   setCallout(c.kind || "wait", c.reason || "Working…");
 }
@@ -754,7 +756,7 @@ function renderLog(items){
   for (const it of items) {
     lastLog = Math.max(lastLog, it.id);
     const d = document.createElement("div");
-    const trade = /BUY|SETTLED/.test(it.msg);
+    const trade = /BUY|SELL|SETTLED|SOLD EARLY/.test(it.msg);
     d.className = it.level + (trade ? " trade" : "");
     d.innerHTML = `<span class="t">${new Date(it.ts*1000).toLocaleTimeString()}</span>`;
     d.appendChild(document.createTextNode(it.msg)); frag.appendChild(d);
@@ -769,6 +771,8 @@ let firstLoad = true;
 function notify(it){
   let m = it.msg.match(/BUY (\d+) (YES|NO) (KX\w+?)15M\S* @ ([\d.]+)/);
   if (m) return toast(`Bet placed · ${m[3].slice(2)}`, `${m[1]} × ${m[2]==="YES"?"UP":"DOWN"} at ${Math.round(+m[4]*100)}¢`, "bet");
+  m = it.msg.match(/SELL (\d+) (YES|NO) (KX\w+?)15M\S* @ ([\d.]+)/);
+  if (m) return toast(`Sold early · ${m[3].slice(2)}`, `${m[1]} × ${m[2]==="YES"?"UP":"DOWN"} at ${Math.round(+m[4]*100)}¢ - the market paid more than the bet was worth`, "win");
   m = it.msg.match(/SETTLED (KX\w+?)15M\S* -> (YES|NO) : (WON|LOST) (\d+)/);
   if (m) return toast(`Round finished · ${m[1].slice(2)}`, `It ended ${m[2]==="YES"?"UP":"DOWN"}. You ${m[3].toLowerCase()} ${m[4]} contract${m[4]==="1"?"":"s"}.`, m[3]==="WON"?"win":"loss");
   if (it.level === "ERROR" && !/order book|WebSocket/.test(it.msg)) toast("Something went wrong", it.msg.slice(0,120), "err");
@@ -780,7 +784,7 @@ $("#openFolder").onclick = () => api("/api/open-folder", {});
 $$("#betFilter button").forEach(b => b.onclick = () => { betFilter = b.dataset.f; segSet($("#betFilter"), "f", betFilter); loadBets(true); });
 async function loadBets(force){
   const rows = await api("/api/bets?mode=" + mode);
-  const key = mode + betFilter + rows.length + rows.filter(r => r.status === "settled").length;
+  const key = mode + betFilter + rows.length + rows.filter(r => r.status === "settled").length + rows.reduce((a, r) => a + (r.closed || 0), 0);
   if (!force && key === lastBetsKey) return; lastBetsKey = key;
   $("#betsTitle").textContent = `${MODE_NAME[mode]} bets`;
   const f = rows.filter(r => betFilter === "all" || (betFilter === "open" ? r.status === "open" :
@@ -794,8 +798,10 @@ async function loadBets(force){
     <th class="r">Cost</th><th>Result</th><th class="r">Profit</th></tr></thead><tbody>` +
     f.map(r => {
       const sym = SYM[r.series] || r.series, cost = r.count * r.price + r.fee;
-      const res = r.status !== "settled" ? `<span class="pill open">Waiting</span>`
-        : `<span class="pill ${r.pnl > 0 ? "won" : "lost"}">${r.pnl > 0 ? "Won" : "Lost"}</span> <span style="color:var(--text-2);font-size:12.5px">ended ${r.result === "yes" ? "UP" : "DOWN"}</span>`;
+      const sub = (t) => ` <span style="color:var(--text-2);font-size:12.5px">${t}</span>`;
+      const res = r.status !== "settled" ? `<span class="pill open">Waiting</span>` + (r.closed ? sub(`sold ${r.closed} early`) : "")
+        : r.result === "sold" ? `<span class="pill ${r.pnl > 0 ? "won" : "lost"}">Sold early</span>` + sub(`for ${fmtMoney(r.exit_proceeds)}`)
+        : `<span class="pill ${r.pnl > 0 ? "won" : "lost"}">${r.pnl > 0 ? "Won" : "Lost"}</span>` + sub(`ended ${r.result === "yes" ? "UP" : "DOWN"}${r.closed ? `, ${r.closed} sold early` : ""}`);
       const t = new Date(r.ts*1000);
       return `<tr><td class="num">${t.toLocaleDateString(undefined,{month:"short",day:"numeric"})} · ${t.toLocaleTimeString()}</td>
         <td><span class="mini-coin" style="background:${COIN[r.series]?.bg || "#888"}">${COIN[r.series]?.g || "?"}</span>${sym}</td>
@@ -878,6 +884,14 @@ function renderSettings(){
     </div>
     <div class="group-f">Limits apply to Practice, Demo and Real Money alike. Changes take effect the next time you press Start.</div>
 
+    <div class="group-t">Trading</div>
+    <div class="group">
+      <div class="srow"><div class="lab"><b>Sell early when it pays more</b><span>The bot sells a bet before the round ends whenever the market pays more than the bet is worth, even under the model's most optimistic assumptions. No target to set.</span></div>
+        <label class="switch"><input type="checkbox" id="f-early_exit" ${d.early_exit ? "checked" : ""}><i></i></label></div>
+      <div class="srow"><div class="lab"><b>Pause around US news</b><span>No new bets from 2 minutes before to 10 minutes after these weekday times (US Eastern), e.g. 08:30 for CPI and jobs reports. Leave empty to turn off.</span></div>
+        <input class="field" id="f-quiet" style="width:130px" value="${esc(d.quiet_times_et || "")}" placeholder="08:30"></div>
+    </div>
+
     <button class="disclosure ${advOpen ? "open" : ""}" id="advBtn">${ICON.chev}Advanced settings</button>
     <div id="adv" style="display:${advOpen ? "block" : "none"}">
       <div class="group" style="margin-top:10px">
@@ -890,6 +904,8 @@ function renderSettings(){
   segSet($("#keyEnv"), "v", d.key_env);
   segSet($("#presetSeg"), "p", preset);
   $("#f-key_id").oninput = e => { draft.key_id = e.target.value; dirty(); };
+  $("#f-early_exit").onchange = e => { draft.early_exit = e.target.checked; dirty(); };
+  $("#f-quiet").oninput = e => { draft.quiet_times_et = e.target.value; dirty(); };
   $$("#keyEnv button").forEach(b => b.onclick = () => { draft.key_env = b.dataset.v; segSet($("#keyEnv"), "v", b.dataset.v); dirty(); });
   $$("#presetSeg button").forEach(b => b.onclick = () => { if (b.dataset.p === "Custom") return;
     Object.assign(draft, settings.presets[b.dataset.p]); draft.preset = b.dataset.p; renderSettings(); dirty(); });
@@ -903,7 +919,7 @@ function renderSettings(){
   $("#testConn").onclick = testConn;
 }
 function isDirty(){
-  const keys = ["key_id","key_env","coins","max_cost_per_market","max_cost_per_window","daily_loss_limit","paper_bankroll","kelly_fraction", ...settings.advanced.map(a => a.name)];
+  const keys = ["key_id","key_env","coins","early_exit","quiet_times_et","max_cost_per_market","max_cost_per_window","daily_loss_limit","paper_bankroll","kelly_fraction", ...settings.advanced.map(a => a.name)];
   return keys.some(k => JSON.stringify(draft[k]) !== JSON.stringify(settings[k]));
 }
 function dirty(){ $("#savebar").classList.toggle("show", isDirty()); }

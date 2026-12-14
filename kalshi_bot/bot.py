@@ -13,10 +13,11 @@ from .book import OrderBook
 from .client import KalshiClient, KalshiError
 from .config import CF_INDEX, Config
 from .feeds import CoinbaseWS, KalshiWS, SpotState
+from .guards import jump_z, quiet_reason, realized_sigma
 from .ledger import Ledger, utc_day_start
 from .model import AVG_WINDOW_S, prob_yes, taker_fee
 from .spot import VolEstimator
-from .strategy import Quote, Signal, evaluate
+from .strategy import Exit, Quote, Signal, evaluate, evaluate_exit
 
 log = logging.getLogger("bot")
 
@@ -39,6 +40,10 @@ class SeriesState:
         self.last_status_log = 0.0
         self.last_snapshot: dict[str, float] = {}
         self.view: dict = {"reason": "Starting...", "kind": "wait"}
+        self.feed_final: dict[str, float] = {}   # ticker -> our feed's settlement-minute average
+        self.basis = (0.0, 0.0, 0)               # learned feed-vs-index gap: mean bps, sd bps, n
+        self.jump_until = 0.0
+        self.last_exit: dict[str, float] = {}
 
 
 class Bot:
@@ -60,6 +65,9 @@ class Bot:
         self._stop: asyncio.Event | None = None
         # trades on Kalshi's demo exchange are kept apart from real-money ones
         self.ledger_mode = "demo" if cfg.mode == "live" and cfg.env == "demo" else cfg.mode
+        self.order_rtt_ms: float | None = None
+        for st in self.states.values():
+            st.basis = self.ledger.basis_stats(st.series)
 
     # ------------------------------------------------------------- plumbing
     def on_update(self, series: str) -> None:
@@ -147,6 +155,15 @@ class Bot:
                 log.error("balance: %s", e)
             await asyncio.sleep(15)
 
+    async def keep_warm(self) -> None:
+        """Live only: keep the dedicated order connection open (no TLS handshake on the first order)."""
+        while True:
+            try:
+                await asyncio.to_thread(self.kalshi.warm)
+            except requests.RequestException as e:
+                log.debug("keep-warm: %s", e)
+            await asyncio.sleep(self.cfg.keep_warm_s)
+
     async def heartbeat(self) -> None:
         while True:
             await asyncio.sleep(self.cfg.heartbeat_s)
@@ -184,40 +201,95 @@ class Bot:
         return n, "ok"
 
     # ------------------------------------------------------------ execution
-    async def execute(self, st: SeriesState, q: Quote, sig: Signal, n: int, tau: float) -> None:
+    async def paper_fill(self, st: SeriesState, yes_bid_side: bool, limit_yes: float,
+                         n: int) -> tuple[int, float]:
+        """Simulate an IOC order: wait one order round trip, then fill against the book as it is
+        then, only at or better than the limit, and only part of the displayed size.
+        Returns (contracts filled, average YES price)."""
         cfg = self.cfg
+        await asyncio.sleep((self.order_rtt_ms or cfg.paper_latency_ms) / 1000.0)
+        q, _ = self.current_quote(st)
+        if q is None:
+            return 0, limit_yes
+        if yes_bid_side:                         # buying YES: takes the YES ask
+            px, size = q.yes_ask, q.yes_ask_size
+            ok = 0 < px <= limit_yes + 1e-9
+        else:                                    # selling YES / buying NO: takes the YES bid
+            px, size = q.yes_bid, q.yes_bid_size
+            ok = 0 < px and px >= limit_yes - 1e-9
+        if not ok:
+            return 0, limit_yes
+        return int(min(n, math.floor(size * cfg.paper_fill_ratio))), px
+
+    async def send_order(self, st: SeriesState, ticker: str, yes_bid_side: bool, n: int,
+                         limit_yes: float, reduce_only: bool = False) -> tuple[int, float, float | None, str, float]:
+        """(filled, average YES price, fee or None for 'compute it', order id, round trip ms)."""
         t0 = time.time()
-        spot_age_ms = (t0 - st.spot.ts) * 1000
-        if cfg.mode == "paper":
-            filled, price = n, sig.price
+        if self.cfg.mode == "paper":
+            filled, px = await self.paper_fill(st, yes_bid_side, limit_yes, n)
+            return filled, px, None, "paper", (time.time() - t0) * 1000
+        resp = await asyncio.to_thread(self.kalshi.create_order, ticker, yes_bid_side, n,
+                                       limit_yes, reduce_only=reduce_only)
+        rtt = (time.time() - t0) * 1000
+        self.order_rtt_ms = rtt if self.order_rtt_ms is None else 0.8 * self.order_rtt_ms + 0.2 * rtt
+        filled = int(float(resp.get("fill_count", 0)))
+        px = float(resp.get("average_fill_price") or limit_yes)
+        fee = float(resp.get("average_fee_paid") or 0) * filled
+        return filled, px, fee, resp.get("order_id", ""), rtt
+
+    async def execute(self, st: SeriesState, q: Quote, sig: Signal, n: int, tau: float) -> int:
+        cfg = self.cfg
+        spot_age_ms = (time.time() - st.spot.ts) * 1000
+        try:
+            filled, avg_yes, fee, order_id, rtt_ms = await self.send_order(
+                st, q.ticker, sig.buy_yes, n, sig.yes_price)
+        except (KalshiError, requests.RequestException) as e:
+            log.error("%s order failed: %s", q.ticker, e)
+            return 0
+        if filled <= 0:
+            log.warning("%s IOC not filled - price moved (order %s, rtt %.0f ms)", q.ticker, order_id, rtt_ms)
+            return 0
+        price = avg_yes if sig.buy_yes else 1.0 - avg_yes
+        if fee is None:
             fee = taker_fee(price, filled, cfg.fee_rate)
-            order_id = "paper"
-            rtt_ms = 0.0
-        else:
-            try:
-                resp = await asyncio.to_thread(self.kalshi.create_order, q.ticker, sig.buy_yes,
-                                               n, sig.yes_price)
-            except (KalshiError, requests.RequestException) as e:
-                log.error("%s order failed: %s", q.ticker, e)
-                return
-            rtt_ms = (time.time() - t0) * 1000
-            filled = int(float(resp.get("fill_count", 0)))
-            order_id = resp.get("order_id", "")
-            if filled <= 0:
-                log.warning("%s IOC not filled (order %s, rtt %.0f ms)", q.ticker, order_id, rtt_ms)
-                return
-            avg_yes = float(resp.get("average_fill_price", sig.yes_price))
-            price = avg_yes if sig.buy_yes else 1.0 - avg_yes
-            fee = float(resp.get("average_fee_paid", 0)) * filled
         self.ledger.record_trade(
             ts=time.time(), mode=self.ledger_mode, series=st.series, ticker=q.ticker, close_ts=q.close_ts,
             buy_yes=int(sig.buy_yes), count=filled, price=price, fee=fee,
             p_model=sig.p_win if sig.buy_yes else 1 - sig.p_win,
             edge=sig.edge, tau=tau, order_id=order_id)
         log.warning("[%s] BUY %d %s %s @ %.2f (fee %.2f)  p_win=%.3f edge=%+.3f  tau=%.0fs  "
-                    "spot age %.0f ms%s", cfg.mode.upper(), filled, "YES" if sig.buy_yes else "NO",
-                    q.ticker, price, fee, sig.p_win, sig.edge, tau, spot_age_ms,
-                    f", order rtt {rtt_ms:.0f} ms" if cfg.mode == "live" else "")
+                    "spot age %.0f ms, order rtt %.0f ms", cfg.mode.upper(), filled,
+                    "YES" if sig.buy_yes else "NO", q.ticker, price, fee, sig.p_win, sig.edge, tau,
+                    spot_age_ms, rtt_ms)
+        return filled
+
+    async def execute_exit(self, st: SeriesState, q: Quote, ex: Exit, n: int, tau: float) -> int:
+        cfg = self.cfg
+        try:
+            # sell YES = ask at the YES bid; sell NO = bid at the YES ask
+            filled, avg_yes, fee, order_id, rtt_ms = await self.send_order(
+                st, q.ticker, not ex.held_yes, n, ex.yes_price, reduce_only=True)
+        except (KalshiError, requests.RequestException) as e:
+            log.error("%s exit order failed: %s", q.ticker, e)
+            return 0
+        if filled <= 0:
+            log.warning("%s exit IOC not filled - price moved (rtt %.0f ms)", q.ticker, rtt_ms)
+            return 0
+        price = avg_yes if ex.held_yes else 1.0 - avg_yes
+        if fee is None:
+            fee = taker_fee(price, filled, cfg.fee_rate)
+        done = self.ledger.record_exit(
+            ts=time.time(), mode=self.ledger_mode, series=st.series, ticker=q.ticker,
+            buy_yes=int(ex.held_yes), count=filled, price=price, fee=fee, p_hold=ex.hold,
+            p_hold_hi=ex.hold_hi, tau=tau, order_id=order_id)
+        log.warning("[%s] SELL %d %s %s @ %.2f (fee %.2f)  worth holding %.3f (at most %.3f)  "
+                    "gain %+.3f/contract  tau=%.0fs, order rtt %.0f ms", cfg.mode.upper(), filled,
+                    "YES" if ex.held_yes else "NO", q.ticker, price, fee, ex.hold, ex.hold_hi,
+                    ex.net - ex.hold, tau, rtt_ms)
+        for t in done:
+            log.warning("SOLD EARLY %s : %s $%.2f on %d contracts", q.ticker,
+                        "PROFIT" if t["pnl"] > 0 else "LOSS", abs(t["pnl"]), t["count"])
+        return filled
 
     # -------------------------------------------------------------- settle
     async def settle_loop(self) -> None:
@@ -234,8 +306,50 @@ class Bot:
                     for t in self.ledger.settle(ticker, result):
                         won = (result == "yes") == bool(t["buy_yes"])
                         log.warning("SETTLED %s -> %s : %s %d contracts",
-                                    ticker, result.upper(), "WON" if won else "LOST", t["count"])
+                                    ticker, result.upper(), "WON" if won else "LOST",
+                                    t["count"] - t["closed"])
                     self.books.pop(ticker, None)
+                    self.learn_basis(ticker, m)
+
+    def learn_basis(self, ticker: str, m: dict) -> None:
+        """No-key mode: compare our feed's final-minute average with the official settlement value."""
+        try:
+            settle_value = float(m.get("expiration_value") or 0)
+        except (TypeError, ValueError):
+            return
+        for st in self.states.values():
+            avg = st.feed_final.pop(ticker, None)
+            if avg is None or settle_value <= 0:
+                continue
+            bps = self.ledger.record_basis(time.time(), st.series, ticker, avg, settle_value)
+            st.basis = self.ledger.basis_stats(st.series)
+            mean, sd, n = st.basis
+            log.info("%s feed gap %+.2f bps (learned: %+.2f +/- %.2f bps over %d rounds)",
+                     ticker, bps, mean, sd, n)
+
+    def feed_adjustment(self, st: SeriesState) -> tuple[float, float]:
+        """(bias bps to remove from our spot, price-noise bps for the model)."""
+        cfg = self.cfg
+        if self.use_kalshi_ws:
+            return 0.0, cfg.basis_bps_index
+        mean, sd, n = st.basis
+        if not cfg.learn_basis or n == 0:
+            return 0.0, cfg.basis_bps
+        w = n / (n + cfg.basis_prior_n)            # trust the learned gap more as rounds add up
+        noise = math.sqrt(w * sd * sd + (1 - w) * cfg.basis_bps ** 2)
+        return w * mean, max(noise, cfg.basis_bps_index)
+
+    def sigma_for(self, st: SeriesState, now: float) -> tuple[float, float]:
+        """(per-second volatility for the model, size of the latest 10s move in std devs)."""
+        cfg = self.cfg
+        candle = st.vol.get()
+        live, _ = realized_sigma(st.spot.secs, now, cfg.live_vol_window_s)
+        z = jump_z(st.spot.secs, now, candle) if candle > 0 else 0.0
+        if z >= cfg.jump_z and now >= st.jump_until:
+            log.warning("%s: sudden price move (%.1f std devs in 10s) - pausing new bets for %.0fs",
+                        st.series, z, cfg.jump_pause_s)
+            st.jump_until = now + cfg.jump_pause_s
+        return max(candle, live or 0.0) * cfg.vol_multiplier, z
 
     # ------------------------------------------------------------ evaluate
     def realized_minute(self, st: SeriesState, now: float) -> tuple[float | None, float | None]:
@@ -295,14 +409,20 @@ class Bot:
             return self.status(st, f"{q.ticker}: waiting for spot",
                                "Waiting for the live coin price...", data=base)
         tau = q.close_ts - now
+        if not self.use_kalshi_ws and 0 < tau <= 2.0:
+            avg, first = st.spot.average_since(q.close_ts - AVG_WINDOW_S)
+            if avg is not None and first - (q.close_ts - AVG_WINDOW_S) <= 3.0:
+                st.feed_final[q.ticker] = avg
         if tau <= 0:
             return
-        sigma = st.vol.get() * cfg.vol_multiplier
+        sigma, _ = self.sigma_for(st, now)
         realized, realized_n = (None, None)
         if tau <= AVG_WINDOW_S:
             realized, realized_n = self.realized_minute(st, now)
-        basis = cfg.basis_bps_index if self.use_kalshi_ws else cfg.basis_bps
-        p = prob_yes(spot, q.strike, tau, sigma, realized, basis, realized_n)
+        bias_bps, basis = self.feed_adjustment(st)
+        spot_m = spot / (1 + bias_bps * 1e-4)
+        realized_m = realized / (1 + bias_bps * 1e-4) if realized is not None else None
+        p = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n)
         data = {**base, "spot": spot, "p": p}
 
         if now - st.last_snapshot.get(q.ticker, 0) >= cfg.snapshot_every_s:
@@ -318,6 +438,25 @@ class Bot:
         if now - st.spot.ts > cfg.max_spot_age_s:
             return self.status(st, head + " | stale spot",
                                "Live price feed is delayed - not betting until it catches up.", data=data)
+
+        # ---- early exit: sell a held position when the bid beats the model's value of holding
+        held_n, held_dir, _ = self.ledger.holding(q.ticker, self.ledger_mode)
+        if held_n and cfg.early_exit and tau > cfg.exit_min_tau_s and not (tau <= AVG_WINDOW_S and realized is None):
+            scen = [prob_yes(spot_m, q.strike, tau, sigma * k, realized_m, basis * b, realized_n)
+                    for k in (cfg.exit_vol_lo, 1.0, cfg.exit_vol_hi) for b in (1.0, cfg.exit_basis_mult)]
+            ex, verdict = evaluate_exit(q, bool(held_dir), p, scen, cfg)
+            if ex is not None:
+                data["hold"] = {"sell": ex.net, "keep": ex.hold, "keep_hi": ex.hold_hi}
+                if verdict == "sell" and now - st.last_exit.get(q.ticker, 0) >= cfg.exit_cooldown_s:
+                    st.last_exit[q.ticker] = now
+                    n = int(min(held_n, math.floor(ex.max_size)))
+                    if n >= 1:
+                        sold = await self.execute_exit(st, q, ex, n, tau)
+                        if sold:
+                            return self.status(
+                                st, head + f" | sold {sold}",
+                                f"Sold {sold} early at {ex.price * 100:.0f}c: the market paid more than "
+                                f"the bet is worth to the bot (at most {ex.hold_hi * 100:.0f}c).", "bet", data)
         if tau > (q.close_ts - q.open_ts) - cfg.skip_first_s:
             return self.status(st, head + " | opening minute",
                                f"Round just opened - waiting {cfg.skip_first_s:.0f}s before betting.",
@@ -328,6 +467,14 @@ class Bot:
         if tau <= AVG_WINDOW_S and realized is None:
             return self.status(st, head + " | missing settlement-minute data",
                                "Final minute: not enough price data to bet safely.", data=data)
+        if now < st.jump_until:
+            return self.status(st, head + " | jump pause",
+                               f"Big sudden price move - pausing new bets for "
+                               f"{st.jump_until - now:.0f}s.", "blocked", data)
+        news = quiet_reason(now, cfg.quiet_times_et, cfg.quiet_before_s, cfg.quiet_after_s)
+        if news:
+            return self.status(st, head + f" | news pause {news}",
+                               f"Pausing new bets around the {news} ET US news release.", "blocked", data)
 
         sig, why = evaluate(q, p, cfg)
         if sig is None:
@@ -359,7 +506,10 @@ class Bot:
                 friendly = f"Found a {side} opportunity, but this round's spending limit is used up."
             return self.status(st, head + f" | signal {'YES' if sig.buy_yes else 'NO'} "
                                           f"edge {sig.edge:+.3f} blocked: {why}", friendly, "blocked", data)
-        await self.execute(st, q, sig, n, tau)
+        if not await self.execute(st, q, sig, n, tau):
+            return self.status(st, head + " | not filled",
+                               f"Tried a {side} bet, but the price moved before the order landed.",
+                               "nobet", data)
         self.status(st, head + " | traded",
                     f"Bet placed: {side} at {sig.price * 100:.0f}c (advantage {sig.edge * 100:.1f}c).",
                     "bet", data)
@@ -390,6 +540,7 @@ class Bot:
                                     {s: st.spot for s, st in self.states.items()},
                                     self.on_update).run())
         if cfg.mode == "live":
+            tasks.append(self.keep_warm())
             self._balance = await asyncio.to_thread(self.kalshi.balance_dollars)
             log.warning("LIVE: real orders will be sent. Balance $%.2f. Create a file named "
                         "'%s' to stop new entries.", self._balance, cfg.kill_switch_file)

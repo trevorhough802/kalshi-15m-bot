@@ -67,6 +67,34 @@ class Config:
     daily_loss_limit: float = 50.0
     kill_switch_file: str = "STOP"
 
+    # --- early exits (no profit target: sell only when the bid beats the model's value of holding)
+    early_exit: bool = True
+    exit_margin: float = 0.005             # extra cushion per contract for fee rounding
+    exit_vol_lo: float = 0.7               # volatility scenarios checked before selling:
+    exit_vol_hi: float = 1.6               #   sell only if the bid beats holding in all of them
+    exit_basis_mult: float = 2.0           # ...and with this much extra price-feed uncertainty
+    exit_min_tau_s: float = 3.0            # no exits in the last seconds (orders may not land)
+    exit_cooldown_s: float = 2.0           # between exit attempts in one market
+
+    # --- realistic paper fills
+    paper_latency_ms: float = 150.0        # simulated order round trip; prices are re-checked after it
+    paper_fill_ratio: float = 0.75         # share of the displayed size we assume we'd actually get
+
+    # --- price-feed gap learning (no-key mode): Coinbase vs. the settlement index
+    learn_basis: bool = True
+    basis_prior_n: float = 10.0            # settlements before the learned gap gets half the weight
+
+    # --- volatility: live realized vol, jump pauses and scheduled-news pauses
+    live_vol_window_s: float = 300.0
+    jump_z: float = 6.0                    # a 10-second move this many std devs = jump
+    jump_pause_s: float = 120.0            # no new entries for this long after a jump
+    quiet_times_et: str = "08:30"          # weekday US news times (ET), comma separated; "" = off
+    quiet_before_s: float = 120.0
+    quiet_after_s: float = 600.0
+
+    # --- order path
+    keep_warm_s: float = 10.0              # live: ping Kalshi so the order connection stays open
+
     db_path: str = "bot.db"
 
     @classmethod

@@ -44,6 +44,9 @@ class KalshiClient:
         self.key_id = key_id
         self.timeout = timeout
         self.session = requests.Session()
+        # orders get their own connection, kept open by warm(), so they never wait behind
+        # market-data requests or pay for a fresh TLS handshake
+        self.order_session = requests.Session()
         self._key = None
         if private_key_path:
             with open(private_key_path, "rb") as f:
@@ -87,11 +90,13 @@ class KalshiClient:
         """Handshake headers; the signed path is /trade-api/ws/v2."""
         return self._headers("GET", self.ws_url)
 
-    def _request(self, method: str, path: str, *, params=None, json=None, auth=False):
+    def _request(self, method: str, path: str, *, params=None, json=None, auth=False,
+                 session: requests.Session | None = None):
         url = self.base + path
         headers = self._headers(method, url) if auth else {}
+        sess = session or self.session
         for attempt in range(3):
-            r = self.session.request(method, url, params=params, json=json,
+            r = sess.request(method, url, params=params, json=json,
                                      headers=headers, timeout=self.timeout)
             if r.status_code == 429 and attempt < 2:
                 time.sleep(0.5 * (attempt + 1))
@@ -119,8 +124,17 @@ class KalshiClient:
             return float(data["balance_dollars"])
         return data["balance"] / 100.0
 
+    def warm(self) -> None:
+        """Cheap request on the order connection so it stays open."""
+        self.order_session.get(self.base + "/exchange/status", timeout=self.timeout)
+
     def create_order(self, ticker: str, buy_yes: bool, count: int, yes_price: float,
-                     time_in_force: str = "immediate_or_cancel") -> dict:
+                     time_in_force: str = "immediate_or_cancel", reduce_only: bool = False) -> dict:
+        """buy_yes=True sends a YES bid, False a YES ask.
+
+        Exits: sell YES = ask at the YES bid; sell NO = bid at the YES ask (Kalshi nets it
+        against the NO position). reduce_only makes sure an exit can never open a new position.
+        """
         body = {
             "ticker": ticker,
             "client_order_id": f"bot15m-{uuid.uuid4().hex[:24]}",
@@ -131,4 +145,7 @@ class KalshiClient:
             "self_trade_prevention_type": "taker_at_cross",
             "cancel_order_on_pause": True,
         }
-        return self._request("POST", "/portfolio/events/orders", json=body, auth=True)
+        if reduce_only:
+            body["reduce_only"] = True
+        return self._request("POST", "/portfolio/events/orders", json=body, auth=True,
+                             session=self.order_session)

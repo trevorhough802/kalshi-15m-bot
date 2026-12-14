@@ -38,12 +38,18 @@ class SpotState:
         self.final_n = 0
         self.final_end_ts = 0.0
         self.samples: deque[tuple[float, float]] = deque(maxlen=3000)
+        self.secs: deque[tuple[int, float]] = deque(maxlen=1200)   # one point per second, 20 min
 
     def set(self, value: float, source_ts: float | None = None) -> None:
         self.value = value
         self.ts = time.time()
         self.source_ts = source_ts or self.ts
         self.samples.append((self.ts, value))
+        sec = int(self.ts)
+        if self.secs and self.secs[-1][0] == sec:
+            self.secs[-1] = (sec, value)
+        else:
+            self.secs.append((sec, value))
 
     def average_since(self, t0: float) -> tuple[float | None, float | None]:
         """(mean of samples since t0, timestamp of the first one)."""

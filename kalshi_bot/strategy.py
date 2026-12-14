@@ -84,3 +84,45 @@ def evaluate(q: Quote, p_yes: float, cfg: Config) -> tuple[Signal | None, str]:
     if not (cfg.min_price <= best.price <= cfg.max_price):
         return None, f"price {best.price:.2f} outside band"
     return best, "ok"
+
+
+@dataclass
+class Exit:
+    held_yes: bool
+    price: float          # what we get per contract for our side (before fees)
+    yes_price: float      # the order's YES-denominated limit price
+    net: float            # price - fee per contract
+    hold: float           # model's central value of holding one contract to settlement
+    hold_hi: float        # the most optimistic value of holding across the model's scenarios
+    gain: float           # net - hold_hi: > 0 means selling beats holding in every scenario
+    max_size: float       # contracts the book will take at that price
+
+
+def evaluate_exit(q: Quote, held_yes: bool, p_yes_central: float,
+                  p_yes_scenarios: list[float], cfg: Config) -> tuple[Exit | None, str]:
+    """Should we sell a held position now instead of holding it to settlement?
+
+    A contract we hold is worth its win probability if we keep it. Selling gets the bid
+    minus the fee. The bot sells only when the bid beats the hold value under every
+    volatility / basis scenario the model considers plausible, so an exit is never driven by
+    the model being slightly too pessimistic about our own side. No profit target is needed:
+    if the market already pays more than the outcome is worth, taking it is the better trade;
+    otherwise holding is.
+    """
+    if held_yes:
+        price, yes_price, size = q.yes_bid, q.yes_bid, q.yes_bid_size
+        hold = p_yes_central
+        hold_hi = max(p_yes_scenarios + [p_yes_central])
+    else:
+        price = 1.0 - q.yes_ask if 0 < q.yes_ask < 1 else 0.0
+        yes_price, size = q.yes_ask, q.yes_ask_size
+        hold = 1.0 - p_yes_central
+        hold_hi = max([1.0 - p for p in p_yes_scenarios] + [hold])
+    if price <= 0 or size <= 0:
+        return None, "no buyers"
+    net = price - fee_per_contract(price, cfg.fee_rate)
+    gain = net - hold_hi - cfg.exit_margin
+    ex = Exit(held_yes, price, yes_price, net, hold, hold_hi, gain, size)
+    if gain <= 0:
+        return ex, "hold"
+    return ex, "sell"

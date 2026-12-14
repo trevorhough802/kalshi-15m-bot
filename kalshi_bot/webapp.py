@@ -146,7 +146,7 @@ class AppState:
                 if bot is not None and series in bot.states:
                     v = dict(bot.states[series].view)
                     c.update({k: v.get(k) for k in ("ticker", "open_ts", "close_ts", "spot", "strike",
-                                                     "p", "bid", "ask", "reason", "kind")})
+                                                     "p", "bid", "ask", "reason", "kind", "hold")})
                     if v.get("ticker"):
                         n, up, cost = led.position(v["ticker"], lmode)
                         c["pos"] = {"n": n, "up": up, "cost": cost} if n else None
@@ -232,6 +232,16 @@ class AppState:
                     s[k] = float(form[k])
                 except (TypeError, ValueError):
                     errors.append(f"'{form[k]}' is not a number.")
+        if "early_exit" in form:
+            s["early_exit"] = bool(form["early_exit"])
+        if "quiet_times_et" in form:
+            times = [t.strip() for t in str(form["quiet_times_et"]).split(",") if t.strip()]
+            ok = all(len(t.split(":")) == 2 and all(x.isdigit() for x in t.split(":"))
+                     and 0 <= int(t.split(":")[0]) < 24 and 0 <= int(t.split(":")[1]) < 60 for t in times)
+            if ok:
+                s["quiet_times_et"] = ", ".join(times)
+            else:
+                errors.append("News pause times must look like 08:30, 14:00.")
         if not s["coins"]:
             errors.append("Choose at least one coin.")
         if any(s[k] <= 0 for k in ("max_cost_per_market", "max_cost_per_window",

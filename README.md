@@ -108,14 +108,44 @@ market's Brier score over a few hundred windows, there is no edge. Don't go live
 | no trading | first 60 s (strike forming), last 20 s |
 | price band | 5¢–95¢, spread ≤ 6¢ |
 
-## Known limitations
+## Early exits
 
-- In no-key mode, Coinbase is not the RTI. The `basis_bps` setting covers the gap, but it is a guess.
-  In key mode the bot streams the index itself.
-- Orders still go over REST, about 85 ms per round trip from a typical home connection. Each
-  live fill logs the spot-tick age and order round trip. Hosting near Kalshi (AWS us-east-1)
-  cuts that further.
-- Paper fills assume you get the full displayed ask size at the ask. Real IOC fills will be worse.
-- It holds positions to settlement and never exits early.
-- The volatility model is plain EWMA with a fixed 1.15× safety multiplier. It has no jump
-  or event awareness, for example around CPI or FOMC releases.
+The bot can sell a bet before the round ends. There's no profit target to set. A contract you
+hold is worth its chance of winning, so the bot compares two numbers on every price update:
+
+- **Sell now:** the best bid for your side, minus Kalshi's fee.
+- **Keep:** the model's win probability, recomputed under a range of volatility and price-feed
+  assumptions (0.7× to 1.6× volatility, up to 2× feed noise). The bot uses the most optimistic
+  of these.
+
+It sells only when selling beats even the most optimistic value of keeping. That makes every exit
+a better expected outcome than holding, and keeps it from selling winners just because the model
+is slightly unsure. This rule both locks in gains when the market overshoots, and gets out of a
+bet the market values above the model. Exits are reduce-only orders, so they can never open a new
+position. You can turn exits off in Settings → Trading.
+
+## How the old limitations are handled
+
+- **Coinbase vs. the settlement index (no-key mode):** after every round, the bot compares its
+  Coinbase average for the final minute with Kalshi's official settlement value. It learns the
+  typical gap and its spread for each coin, then removes the gap and sizes its uncertainty from
+  real data. It leans on the learned values more as more rounds come in. With an API key the bot
+  streams the index itself, which is still the best option.
+- **Order speed:** orders use their own HTTPS connection, which a ping keeps open every 10
+  seconds. So an order never waits behind market-data requests or a new TLS handshake. Each fill
+  logs its round trip. Orders still go over REST (Kalshi has no WebSocket orders). Running the
+  bot near Kalshi (AWS us-east-1) is the remaining speed-up.
+- **Paper fills:** a practice order now waits one order round trip, then fills against the book
+  as it is at that moment. It fills only at the limit price or better, and only 75% of the shown
+  size. If the price moved, there's no fill, just like a real IOC order.
+- **Volatility:** the model uses the higher of the candle EWMA and live 5-second realized
+  volatility from the last 5 minutes. A sudden 10-second move of 6+ standard deviations pauses new
+  bets for 2 minutes. New bets also pause around scheduled US news, by default 08:30 ET on weekdays
+  (CPI, jobs, PPI), and you can add times like 14:00 for FOMC days in Settings → Trading.
+  Exits keep working during pauses.
+
+## Remaining limitations
+
+- No-key mode's learned gap needs a few dozen settled rounds per coin to be reliable.
+- FOMC and other news on unusual dates is only caught by the jump guard unless you add the time.
+- Live IOC fills can still race other traders. Compare the logged round trips with your fills.
