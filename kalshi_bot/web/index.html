@@ -210,6 +210,21 @@ svg.i{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .panel-h .t{font-weight:600}
 .panel-h .s{color:var(--text-2);font-size:13px}
 table{width:100%;border-collapse:collapse}
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:14px 18px;border-bottom:1px solid var(--sep)}
+.filters .lbl2{font-size:12px;font-weight:600;color:var(--text-2);margin-right:-6px}
+.chips{display:inline-flex;gap:6px}
+.chip-btn{border:1px solid var(--sep-strong);background:var(--surface-2);color:var(--text-2);border-radius:980px;padding:4px 11px;
+  font-size:12.5px;font-weight:600;cursor:default;display:inline-flex;align-items:center;gap:6px}
+.chip-btn.on{background:var(--accent-tint);border-color:transparent;color:var(--accent)}
+.chip-btn .mini-coin{margin:0}
+.date{padding:5px 8px;border-radius:8px;border:1px solid var(--sep-strong);background:var(--surface-2);color:var(--text);font:inherit;font-size:12.5px}
+.search{width:190px;padding:6px 11px;font-size:13px}
+.totals{display:flex;flex-wrap:wrap;gap:8px 26px;padding:12px 18px;border-bottom:1px solid var(--sep);font-size:13px;color:var(--text-2)}
+.totals b{color:var(--text);font-weight:650;margin-left:5px}
+.more{display:block;margin:14px auto}
+td .round{color:var(--text-2);font-size:12.5px}
+#betsBody{overflow-x:auto}
+#betsBody td,#betsBody th{white-space:nowrap;padding-left:14px;padding-right:14px}
 th{font-size:12px;font-weight:600;color:var(--text-2);text-align:left;padding:10px 18px;border-bottom:1px solid var(--sep);
   position:sticky;top:0;background:var(--surface)}
 td{padding:11px 18px;border-bottom:1px solid var(--sep);font-size:13.5px}
@@ -345,7 +360,7 @@ td.r,th.r{text-align:right}
     </div>
     <nav class="nav" id="nav">
       <button data-page="overview" class="active"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg>Overview</button>
-      <button data-page="bets"><svg class="i" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/></svg>My Bets<span class="badge" id="betsBadge" hidden></span></button>
+      <button data-page="bets"><svg class="i" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/></svg>History<span class="badge" id="betsBadge" hidden></span></button>
       <button data-page="performance"><svg class="i" viewBox="0 0 24 24"><path d="M3 20h18"/><path d="M6 16v-5M11 16V7M16 16v-3M21 16V4"/></svg>Is It Working?</button>
       <button data-page="settings"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>Settings</button>
       <button data-page="help"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .9-1 1.6v.6"/><circle cx="12" cy="17" r=".6" fill="currentColor"/></svg>Help</button>
@@ -392,11 +407,25 @@ td.r,th.r{text-align:right}
       <section class="page" id="page-bets">
         <div class="panel">
           <div class="panel-h">
-            <div><div class="t" id="betsTitle">Practice bets</div><div class="s">Newest first. Switch mode at the top to see other bets.</div></div>
+            <div><div class="t" id="betsTitle">Practice trades</div><div class="s" id="betsSub">Newest first.</div></div>
             <div class="spacer" style="flex:1"></div>
-            <div class="seg" id="betFilter"><div class="thumb"></div>
-              <button data-f="all">All</button><button data-f="open">Open</button><button data-f="won">Won</button><button data-f="lost">Lost</button></div>
+            <div class="seg" id="scopeSeg"><div class="thumb"></div><button data-v="mode" id="scopeMode">This mode</button><button data-v="all">All modes</button></div>
+            <button class="btn btn-plain" id="csvBtn">Export CSV</button>
           </div>
+          <div class="filters">
+            <span class="lbl2">When</span>
+            <div class="seg" id="periodSeg"><div class="thumb"></div><button data-v="today">Today</button><button data-v="7">7 days</button><button data-v="30">30 days</button><button data-v="all">All</button><button data-v="custom">Custom</button></div>
+            <span id="customDates" hidden><input type="date" class="date" id="dFrom"> – <input type="date" class="date" id="dTo"></span>
+            <span class="lbl2">Coin</span><div class="chips" id="coinChips"></div>
+            <span class="lbl2">Bet</span>
+            <div class="seg" id="sideSeg"><div class="thumb"></div><button data-v="">Both</button><button data-v="up">UP</button><button data-v="down">DOWN</button></div>
+            <span class="lbl2">Result</span>
+            <div class="seg" id="betFilter"><div class="thumb"></div>
+              <button data-f="all">All</button><button data-f="open">Open</button><button data-f="won">Won</button><button data-f="lost">Lost</button><button data-f="sold">Sold early</button></div>
+            <input class="field search" id="hSearch" placeholder="Search market, e.g. 1915" spellcheck="false">
+            <button class="btn btn-link" id="hReset">Reset</button>
+          </div>
+          <div class="totals" id="hTotals"></div>
           <div id="betsBody"></div>
         </div>
       </section>
@@ -544,7 +573,7 @@ function segSet(seg, attr, value){
 
 /* ---------------- navigation ---------------- */
 const PAGES = {
-  overview:["Overview","Live 15-minute rounds"], bets:["My Bets","Every bet the bot has placed"],
+  overview:["Overview","Live 15-minute rounds"], bets:["Trade History","Every bet, filtered any way you like"],
   performance:["Is It Working?","Is the bot actually better than the market?"],
   settings:["Settings","Account, coins and risk limits"], help:["Help","How everything works"],
   activity:["Activity","Detailed log for experienced users"],
@@ -554,7 +583,7 @@ function go(page){
   $$(".page").forEach(p => p.classList.toggle("active", p.id === "page-" + page));
   $("#pageTitle").textContent = PAGES[page][0]; $("#pageSub").textContent = PAGES[page][1];
   if (page === "bets") loadBets(true);
-  requestAnimationFrame(() => segSet($("#betFilter"), "f", betFilter));
+  requestAnimationFrame(segAll);
 }
 $$("#nav button").forEach(b => b.onclick = () => go(b.dataset.page));
 
@@ -846,34 +875,88 @@ $("#detailLog").onchange = e => api("/api/detail-log", {on:e.target.checked});
 $("#openFolder").onclick = () => api("/api/open-folder", {});
 
 /* ---------------- bets ---------------- */
-$$("#betFilter button").forEach(b => b.onclick = () => { betFilter = b.dataset.f; segSet($("#betFilter"), "f", betFilter); loadBets(true); });
+/* ---------------- trade history ---------------- */
+const H = {scope:"mode", period:"all", from:"", to:"", coins:[], side:"", search:"", rows:[], totals:null, limit:200};
+function hParams(extra = {}){
+  const p = new URLSearchParams({mode: H.scope === "all" ? "all" : mode, limit: H.limit, offset: 0, ...extra});
+  const day = 86400, now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()/1000;
+  if (H.period === "today") p.set("start", startOfToday);
+  else if (H.period === "7" || H.period === "30") p.set("start", startOfToday - (+H.period - 1) * day);
+  else if (H.period === "custom") {
+    if (H.from) p.set("start", new Date(H.from + "T00:00").getTime()/1000);
+    if (H.to) p.set("end", new Date(H.to + "T00:00").getTime()/1000 + day);
+  }
+  if (H.coins.length) p.set("series", H.coins.join(","));
+  if (H.side) p.set("side", H.side);
+  if (betFilter !== "all") p.set("result", betFilter);
+  if (H.search.trim()) p.set("search", H.search.trim());
+  return p;
+}
+function roundLabel(r){
+  const end = new Date(r.close_ts*1000), start = new Date(r.close_ts*1000 - 900000);
+  const tf = d => d.toLocaleTimeString(undefined, {hour:"numeric", minute:"2-digit"});
+  return `${end.toLocaleDateString(undefined,{month:"short",day:"numeric"})}, ${tf(start)}–${tf(end)}`;
+}
+function setupHistory(){
+  $("#coinChips").innerHTML = Object.keys(COIN).map(s => `<button class="chip-btn" data-coin="${s}"><span class="mini-coin" style="background:${COIN[s].bg}">${COIN[s].g}</span>${SYM[s]}</button>`).join("");
+  $$("#coinChips .chip-btn").forEach(b => b.onclick = () => {
+    const c = b.dataset.coin; H.coins = H.coins.includes(c) ? H.coins.filter(x => x !== c) : [...H.coins, c];
+    b.classList.toggle("on", H.coins.includes(c)); loadBets(true); });
+  $$("#periodSeg button").forEach(b => b.onclick = () => { H.period = b.dataset.v; segSet($("#periodSeg"), "v", H.period);
+    $("#customDates").hidden = H.period !== "custom"; loadBets(true); });
+  $$("#sideSeg button").forEach(b => b.onclick = () => { H.side = b.dataset.v; segSet($("#sideSeg"), "v", H.side); loadBets(true); });
+  $$("#scopeSeg button").forEach(b => b.onclick = () => { H.scope = b.dataset.v; segSet($("#scopeSeg"), "v", H.scope); loadBets(true); });
+  $$("#betFilter button").forEach(b => b.onclick = () => { betFilter = b.dataset.f; segSet($("#betFilter"), "f", betFilter); loadBets(true); });
+  $("#dFrom").onchange = e => { H.from = e.target.value; loadBets(true); };
+  $("#dTo").onchange = e => { H.to = e.target.value; loadBets(true); };
+  let tmr; $("#hSearch").oninput = e => { H.search = e.target.value; clearTimeout(tmr); tmr = setTimeout(() => loadBets(true), 250); };
+  $("#hReset").onclick = () => { Object.assign(H, {period:"all", from:"", to:"", coins:[], side:"", search:"", limit:200}); betFilter = "all";
+    $("#hSearch").value = ""; $("#dFrom").value = ""; $("#dTo").value = ""; $("#customDates").hidden = true;
+    $$("#coinChips .chip-btn").forEach(b => b.classList.remove("on")); segAll(); loadBets(true); };
+  $("#csvBtn").onclick = () => { const p = hParams(); p.set("t", TOKEN); window.location.href = "/api/history.csv?" + p.toString(); };
+}
+function segAll(){ segSet($("#periodSeg"), "v", H.period); segSet($("#sideSeg"), "v", H.side); segSet($("#scopeSeg"), "v", H.scope); segSet($("#betFilter"), "f", betFilter); }
 async function loadBets(force){
-  const rows = await api("/api/bets?mode=" + mode);
-  const key = mode + betFilter + rows.length + rows.filter(r => r.status === "settled").length + rows.reduce((a, r) => a + (r.closed || 0), 0);
+  const p = hParams();
+  const data = await api("/api/history?" + p.toString());
+  const rows = data.rows, t = data.totals;
+  const key = p.toString() + JSON.stringify(t) + rows.reduce((a, r) => a + (r.closed || 0) + (r.status === "settled" ? 1 : 0), 0);
   if (!force && key === lastBetsKey) return; lastBetsKey = key;
-  $("#betsTitle").textContent = `${MODE_NAME[mode]} bets`;
-  const f = rows.filter(r => betFilter === "all" || (betFilter === "open" ? r.status === "open" :
-      r.status === "settled" && ((r.pnl > 0) === (betFilter === "won"))));
-  if (!f.length) {
-    $("#betsBody").innerHTML = `<div class="empty"><div class="ic">${ICON.ticket}</div><b>No bets ${betFilter === "all" ? "yet" : "here"}</b>
-      ${betFilter === "all" ? "Press Start. The bot only bets when it finds a clear advantage, so this can take a while." : "Try another filter."}</div>`;
+  $("#scopeMode").textContent = MODE_NAME[mode];
+  $("#betsTitle").textContent = H.scope === "all" ? "All trades" : `${MODE_NAME[mode]} trades`;
+  $("#betsSub").textContent = H.scope === "all" ? "Practice, Demo and Real Money together. Newest first." : "Only this mode. Newest first.";
+  const fin = t.finished;
+  $("#hTotals").innerHTML = t.count ? `<span>Bets<b>${t.count}</b></span><span>Staked<b>${fmtMoney(t.staked)}</b></span>
+    <span>Profit<b class="${cls(t.pnl)}">${fmtMoney(t.pnl, true)}</b></span>
+    <span>Win rate<b>${fin ? Math.round(t.wins / fin * 100) + "%" : "–"}</b></span><span>Fees<b>${fmtMoney(t.fees)}</b></span>
+    ${t.count > rows.length ? `<span style="margin-left:auto">Showing newest ${rows.length}</span>` : ""}` : "";
+  if (!rows.length) {
+    const filtered = p.toString() !== new URLSearchParams({mode: H.scope === "all" ? "all" : mode, limit: H.limit, offset: 0}).toString();
+    $("#betsBody").innerHTML = `<div class="empty"><div class="ic">${ICON.ticket}</div><b>${filtered ? "No trades match these filters" : "No trades yet"}</b>
+      ${filtered ? "Try a wider date range or press Reset." : "Press Start. The bot only bets when it finds a clear advantage, so this can take a while."}</div>`;
     return;
   }
-  $("#betsBody").innerHTML = `<table><thead><tr><th>Time</th><th>Coin</th><th>Bet</th><th class="r">Contracts</th><th class="r">Price</th>
+  const allModes = H.scope === "all";
+  const MN = {paper:"Practice", demo:"Demo", live:"Real"};
+  $("#betsBody").innerHTML = `<table><thead><tr><th>Time</th>${allModes ? "<th>Mode</th>" : ""}<th>Market</th><th>Bet</th><th class="r">Contracts</th><th class="r">Price</th>
     <th class="r">Cost</th><th>Result</th><th class="r">Profit</th></tr></thead><tbody>` +
-    f.map(r => {
+    rows.map(r => {
       const sym = SYM[r.series] || r.series, cost = r.count * r.price + r.fee;
-      const sub = (t) => ` <span style="color:var(--text-2);font-size:12.5px">${t}</span>`;
+      const sub = (x) => ` <span style="color:var(--text-2);font-size:12.5px">${x}</span>`;
       const res = r.status !== "settled" ? `<span class="pill open">Waiting</span>` + (r.closed ? sub(`sold ${r.closed} early`) : "")
         : r.result === "sold" ? `<span class="pill ${r.pnl > 0 ? "won" : "lost"}">Sold early</span>` + sub(`for ${fmtMoney(r.exit_proceeds)}`)
         : `<span class="pill ${r.pnl > 0 ? "won" : "lost"}">${r.pnl > 0 ? "Won" : "Lost"}</span>` + sub(`ended ${r.result === "yes" ? "UP" : "DOWN"}${r.closed ? `, ${r.closed} sold early` : ""}`);
-      const t = new Date(r.ts*1000);
-      return `<tr><td class="num">${t.toLocaleDateString(undefined,{month:"short",day:"numeric"})} · ${t.toLocaleTimeString()}</td>
-        <td><span class="mini-coin" style="background:${COIN[r.series]?.bg || "#888"}">${COIN[r.series]?.g || "?"}</span>${sym}</td>
+      const tm = new Date(r.ts*1000);
+      return `<tr><td class="num">${tm.toLocaleDateString(undefined,{month:"short",day:"numeric"})} · ${tm.toLocaleTimeString()}</td>
+        ${allModes ? `<td>${MN[r.mode] || r.mode}</td>` : ""}
+        <td title="${esc(r.ticker)}"><span class="mini-coin" style="background:${COIN[r.series]?.bg || "#888"}">${COIN[r.series]?.g || "?"}</span>${sym} <span class="round">${roundLabel(r)}</span></td>
         <td><span class="pill ${r.buy_yes ? "up" : "down"}">${r.buy_yes ? "▲ UP" : "▼ DOWN"}</span></td>
         <td class="r num">${r.count}</td><td class="r num">${Math.round(r.price*100)}¢</td><td class="r num">${fmtMoney(cost)}</td>
         <td>${res}</td><td class="r num ${r.status === "settled" ? cls(r.pnl) : ""}">${r.status === "settled" ? fmtMoney(r.pnl, true) : "–"}</td></tr>`;
-    }).join("") + "</tbody></table>";
+    }).join("") + "</tbody></table>" +
+    (t.count > rows.length ? `<button class="btn btn-plain more" id="moreBtn">Show ${Math.min(200, t.count - rows.length)} more</button>` : "");
+  const mb = $("#moreBtn"); if (mb) mb.onclick = () => { H.limit += 200; loadBets(true); };
 }
 
 /* ---------------- performance ---------------- */
@@ -1055,7 +1138,8 @@ function onboard(i = 0){
   draft = structuredClone(settings);
   mode = settings.mode;
   buildCards(); renderSettings(); renderBanner();
-  requestAnimationFrame(() => { segSet($("#modeSeg"), "mode", mode); segSet($("#betFilter"), "f", betFilter); });
+  setupHistory();
+  requestAnimationFrame(() => { segSet($("#modeSeg"), "mode", mode); segAll(); });
   await poll();
   setInterval(poll, 700);
   setInterval(() => S && S.cards.forEach(updateCard), 250);

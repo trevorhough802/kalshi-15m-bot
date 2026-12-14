@@ -48,6 +48,9 @@ class Ledger:
         for name, decl in (("closed", "INTEGER DEFAULT 0"), ("exit_proceeds", "REAL DEFAULT 0")):
             if name not in cols:
                 self.db.execute(f"ALTER TABLE trades ADD COLUMN {name} {decl}")
+        # which mode recorded each model measurement (older rows were Practice)
+        if "mode" not in {r[1] for r in self.db.execute("PRAGMA table_info(snapshots)")}:
+            self.db.execute("ALTER TABLE snapshots ADD COLUMN mode TEXT")
         self.db.commit()
 
     # ---------------------------------------------------------------- writes
@@ -248,13 +251,61 @@ class Ledger:
                             "FROM exits WHERE ticker=? AND mode=?", (ticker, mode)).fetchone()
         return int(r[0]), r[1]
 
-    def calibration(self) -> dict:
+    def calibration(self, mode: str | None = None) -> dict:
+        where = "" if mode is None else " AND COALESCE(mode,'paper')=?"
         rows = self.db.execute(
             "SELECT p_model, (yes_bid+yes_ask)/2 AS mid, result FROM snapshots "
-            "WHERE result IN ('yes','no') AND yes_bid>0 AND yes_ask>0").fetchall()
+            "WHERE result IN ('yes','no') AND yes_bid>0 AND yes_ask>0" + where,
+            () if mode is None else (mode,)).fetchall()
         if not rows:
             return {"n": 0, "model": None, "market": None}
         y = [1.0 if r["result"] == "yes" else 0.0 for r in rows]
         return {"n": len(rows),
                 "model": sum((r["p_model"] - v) ** 2 for r, v in zip(rows, y)) / len(rows),
                 "market": sum((r["mid"] - v) ** 2 for r, v in zip(rows, y)) / len(rows)}
+
+    # ------------------------------------------------------------ trade history
+    RESULT_SQL = {
+        "open": "status='open'",
+        "won": "status='settled' AND COALESCE(result,'')<>'sold' AND pnl>0",
+        "lost": "status='settled' AND COALESCE(result,'')<>'sold' AND pnl<=0",
+        "sold": "result='sold' OR closed>0",
+        "finished": "status='settled'",
+    }
+
+    def query_trades(self, mode: str | None = None, start: float | None = None,
+                     end: float | None = None, series: list[str] | None = None,
+                     side: str | None = None, result: str | None = None, search: str = "",
+                     limit: int = 200, offset: int = 0) -> dict:
+        """Filtered trade history, newest first, with totals over everything that matches.
+
+        mode None = every mode. side 'up'/'down'. result: open, won, lost, sold, finished.
+        search matches the market ticker (e.g. '1915' or 'KXBTC15M-26DEC13').
+        """
+        where, args = ["1=1"], []
+        if mode:
+            where.append("mode=?"); args.append(mode)
+        if start is not None:
+            where.append("ts>=?"); args.append(start)
+        if end is not None:
+            where.append("ts<?"); args.append(end)
+        if series:
+            where.append(f"series IN ({','.join('?' * len(series))})"); args += list(series)
+        if side in ("up", "down"):
+            where.append("buy_yes=?"); args.append(1 if side == "up" else 0)
+        if result in self.RESULT_SQL:
+            where.append(f"({self.RESULT_SQL[result]})")
+        if search.strip():
+            where.append("ticker LIKE ?"); args.append(f"%{search.strip().upper()}%")
+        w = " AND ".join(where)
+        rows = self.db.execute(f"SELECT * FROM trades WHERE {w} ORDER BY ts DESC LIMIT ? OFFSET ?",
+                               (*args, int(limit), int(offset))).fetchall()
+        t = self.db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(count*price+fee),0), "
+            "COALESCE(SUM(CASE WHEN status='settled' THEN pnl END),0), "
+            "COALESCE(SUM(CASE WHEN status='settled' THEN 1 ELSE 0 END),0), "
+            "COALESCE(SUM(CASE WHEN status='settled' AND pnl>0 THEN 1 ELSE 0 END),0), "
+            f"COALESCE(SUM(fee),0) FROM trades WHERE {w}", args).fetchone()
+        return {"rows": [dict(r) for r in rows],
+                "totals": {"count": t[0], "staked": t[1], "pnl": t[2], "finished": t[3],
+                           "wins": t[4], "fees": t[5]}}

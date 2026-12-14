@@ -453,7 +453,7 @@ class Bot:
         if now - st.last_snapshot.get(q.ticker, 0) >= cfg.snapshot_every_s:
             st.last_snapshot[q.ticker] = now
             self.ledger.record_snapshot(
-                ts=now, series=st.series, ticker=q.ticker, close_ts=q.close_ts, tau=tau,
+                ts=now, mode=self.ledger_mode, series=st.series, ticker=q.ticker, close_ts=q.close_ts, tau=tau,
                 spot=spot, strike=q.strike, sigma=sigma, p_model=p,
                 yes_bid=q.yes_bid, yes_ask=q.yes_ask)
 

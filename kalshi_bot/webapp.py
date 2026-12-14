@@ -124,6 +124,8 @@ class AppState:
         self.restart = threading.Event()       # set after an update is installed
         self.restart_exe: str | None = None
         self.started = time.time()
+        self._bal_cache: dict[str, tuple[float, float | None]] = {}
+        self._bal_pending: set[str] = set()
 
     # --------------------------------------------------------------- updates
     def update_loop(self) -> None:
@@ -206,13 +208,15 @@ class AppState:
                 else:
                     c["live"] = False
                 cards.append(c)
-            cal = led.calibration()
+            cal = led.calibration(lmode)
         finally:
             led.db.close()
         if mode == "practice":
             balance = self.settings["paper_bankroll"] + sm["pnl"] - sm["open_cost"]
         else:
             balance = getattr(bot, "_balance", None) if bot else None
+            if balance is None:
+                balance = self.kalshi_balance(mode)
         err, r.error = (r.error, None) if not running else (None, r.error)
         return {
             "now": clock.now(), "running": running, "stopping": running and r.stopping,
@@ -226,6 +230,64 @@ class AppState:
             "update": self.updater.view(),
             "restarting": self.restart.is_set(),
         }
+
+    def kalshi_balance(self, mode: str) -> float | None:
+        """Kalshi cash for Demo/Real while the bot is stopped: cached, refreshed in the background."""
+        s = self.settings
+        env = "demo" if mode == "demo" else "prod"
+        if not S.has_key(s) or s.get("key_env", "prod") != env:
+            return None
+        ts, val = self._bal_cache.get(mode, (0.0, None))
+        if time.time() - ts > 30 and mode not in self._bal_pending:
+            self._bal_pending.add(mode)
+
+            def fetch():
+                try:
+                    v = KalshiClient(env, s["key_id"], s["key_path"]).balance_dollars()
+                except Exception:
+                    v = self._bal_cache.get(mode, (0.0, None))[1]
+                self._bal_cache[mode] = (time.time(), v)
+                self._bal_pending.discard(mode)
+            threading.Thread(target=fetch, daemon=True).start()
+        return val
+
+    def history(self, q: dict) -> dict:
+        def one(k, default=None):
+            v = q.get(k, [default])[0]
+            return v if v not in ("", None) else default
+        mode = one("mode", "practice")
+        led = Ledger(DB_PATH)
+        try:
+            return led.query_trades(
+                mode=None if mode == "all" else LEDGER_MODE.get(mode, "paper"),
+                start=float(one("start")) if one("start") else None,
+                end=float(one("end")) if one("end") else None,
+                series=[x for x in (one("series", "") or "").split(",") if x] or None,
+                side=one("side"), result=one("result"), search=one("search", "") or "",
+                limit=min(int(one("limit", 200)), 100000), offset=int(one("offset", 0)))
+        finally:
+            led.db.close()
+
+    def history_csv(self, q: dict) -> bytes:
+        import csv
+        import io
+        from datetime import datetime
+        data = self.history({**q, "limit": ["100000"], "offset": ["0"]})
+        out = io.StringIO()
+        w = csv.writer(out)
+        w.writerow(["time", "mode", "coin", "market", "bet", "contracts", "price", "fee", "cost",
+                     "sold_early", "sale_proceeds", "status", "result", "profit", "model_win_prob",
+                     "edge", "seconds_left_at_entry", "order_id"])
+        names = {"paper": "practice", "demo": "demo", "live": "real"}
+        for r in data["rows"]:
+            w.writerow([datetime.fromtimestamp(r["ts"]).strftime("%Y-%m-%d %H:%M:%S"),
+                        names.get(r["mode"], r["mode"]), S.COIN_NAMES.get(r["series"], (r["series"], ""))[1],
+                        r["ticker"], "UP" if r["buy_yes"] else "DOWN", r["count"], f'{r["price"]:.4f}',
+                        f'{r["fee"]:.2f}', f'{r["count"] * r["price"] + r["fee"]:.2f}', r.get("closed") or 0,
+                        f'{r.get("exit_proceeds") or 0:.2f}', r["status"], r["result"] or "",
+                        "" if r["pnl"] is None else f'{r["pnl"]:.2f}', f'{r["p_model"]:.4f}',
+                        f'{r["edge"]:.4f}', f'{r["tau"]:.0f}', r["order_id"]])
+        return out.getvalue().encode("utf-8-sig")
 
     def bets(self, mode: str) -> list[dict]:
         led = Ledger(DB_PATH)
@@ -407,6 +469,17 @@ def make_handler(app: AppState, token: str, port_ref: list):
                 self._json(app.public_settings())
             elif u.path == "/api/bets":
                 self._json(app.bets(q.get("mode", ["practice"])[0]))
+            elif u.path == "/api/history":
+                self._json(app.history(q))
+            elif u.path == "/api/history.csv":
+                data = app.history_csv(q)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition",
+                                 f'attachment; filename="kalshi-bot-trades-{time.strftime("%Y-%m-%d")}.csv"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
             else:
                 self._json({"error": "not found"}, 404)
 
