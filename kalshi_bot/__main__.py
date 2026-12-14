@@ -100,8 +100,12 @@ def run_command(a: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    if getattr(sys, "frozen", False):
-        os.chdir(app_dir())  # .env, bot.db, STOP and key files live next to the .exe
+    if getattr(sys, "frozen", False) and len(sys.argv) > 1:
+        # command-line use of the .exe shares the app's data folder
+        from .datadir import data_dir, migrate
+        home = data_dir()
+        migrate(home)
+        os.chdir(home)
     load_dotenv()
     if len(sys.argv) == 1:
         from .webapp import main as app_main

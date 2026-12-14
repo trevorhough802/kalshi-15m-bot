@@ -48,7 +48,11 @@ It opens its own app window (an Edge "app mode" window, with no browser bars) th
 
 Light and dark mode follow Windows. Closing the window stops the bot. Practice, Demo and Real
 Money bets are kept separate. `settings.json`, `bot.db`, `app.log` and the imported key file are
-stored next to the .exe.
+kept in `%LOCALAPPDATA%\KalshiBot\data`, so moving the .exe or updating it never loses them.
+Settings from versions before 1.2.1, which were kept next to the .exe, are copied there
+automatically the first time. The app updates itself from this repo's Releases. To ship an
+update, bump `__version__` in `kalshi_bot/__init__.py` and push to `main`: GitHub Actions
+builds and publishes the release.
 
 The app's local server only listens on 127.0.0.1 and requires a random per-launch token, so other
 web pages can't control it. The speed is the same as the Python version.

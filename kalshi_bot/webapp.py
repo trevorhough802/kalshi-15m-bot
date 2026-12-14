@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives import serialization
 
 from . import __version__, clock
 from . import settings as S
+from .datadir import data_dir, migrate
 from .updater import CHECK_EVERY_S, Updater, cleanup_old
 from .bot import Bot, friendly_kalshi_error
 from .client import KalshiClient
@@ -471,9 +472,15 @@ def serve(open_window: bool = True, port: int = 0) -> tuple[ThreadingHTTPServer,
 
 
 def main() -> None:
+    copied = []
     if getattr(sys, "frozen", False):
-        os.chdir(os.path.dirname(sys.executable))
+        home = data_dir()            # settings, key and bets survive moves and updates
+        copied = migrate(home)
+        os.chdir(home)
     httpd, app, url = serve()
+    if copied:
+        logging.getLogger("bot").warning("Moved your %s from an older version to %s.",
+                                         ", ".join(copied), os.getcwd())
     threading.Thread(target=app.update_loop, daemon=True, name="updater").start()
     browser = find_browser()
     proc = None
