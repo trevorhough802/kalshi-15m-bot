@@ -835,6 +835,8 @@ async function updateAction(){
 }
 
 /* ---------------- polling ---------------- */
+// tell the app when its window closes, so it can quit right away (a reload just polls again)
+window.addEventListener("pagehide", () => navigator.sendBeacon("/api/bye?t=" + encodeURIComponent(TOKEN), "{}"));
 async function poll(){
   let st;
   try { st = await api("/api/state?since=" + lastLog); } catch(e) { setOffline(); return; }

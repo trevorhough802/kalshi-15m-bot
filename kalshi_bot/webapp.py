@@ -22,6 +22,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import requests
 from cryptography.hazmat.primitives import serialization
 
 from . import __version__, clock
@@ -112,6 +113,9 @@ class AppState:
         self.runner = BotRunner()
         self.logbuf = LogBuffer()
         self.last_seen = time.time()
+        self.seen_once = False
+        self.bye_at = 0.0
+        self.quit = threading.Event()
         self.run_mode: str | None = None
         self.lock = threading.Lock()
         root = logging.getLogger()
@@ -197,6 +201,7 @@ class AppState:
 
     def state(self, since: int) -> dict:
         self.last_seen = time.time()
+        self.seen_once = True
         r = self.runner
         running = r.running
         bot = r.bot if running else None
@@ -515,6 +520,9 @@ def make_handler(app: AppState, token: str, port_ref: list):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+            elif u.path == "/api/ping":
+                self._json({"ok": True, "version": __version__, "running": app.runner.running,
+                            "pid": os.getpid()})
             elif u.path == "/api/state":
                 self._json(app.state(int(q.get("since", ["0"])[0] or 0)))
             elif u.path == "/api/settings":
@@ -555,6 +563,8 @@ def make_handler(app: AppState, token: str, port_ref: list):
                 "/api/onboarded": app.finish_onboarding,
                 "/api/update/check": app.check_update,
                 "/api/update/install": app.install_update,
+                "/api/bye": app.page_closed,
+                "/api/quit": app.request_quit,
                 "/api/open-folder": lambda: (os.startfile(os.getcwd()) if os.name == "nt" else None,
                                              {"ok": True})[1],
             }
@@ -597,33 +607,100 @@ def serve(open_window: bool = True, port: int = 0) -> tuple[ThreadingHTTPServer,
     return httpd, app, url
 
 
+INSTANCE_FILE = "instance.json"
+
+
+def other_instance() -> dict | None:
+    """A copy of the app that is already running for this Windows user, if any."""
+    try:
+        with open(INSTANCE_FILE, encoding="utf-8") as f:
+            info = json.load(f)
+        r = requests.get(f"http://127.0.0.1:{int(info['port'])}/api/ping",
+                         headers={"X-Token": info["token"]}, timeout=1.5)
+        if r.ok and r.json().get("ok"):
+            return {**info, **r.json()}
+    except Exception:
+        pass
+    return None
+
+
+def open_window(url: str):
+    """Open the app window. Returns the browser process (or None for a normal browser tab)."""
+    browser = find_browser()
+    if not browser:
+        webbrowser.open(url)
+        return None
+    profile = os.path.join(os.environ.get("LOCALAPPDATA", os.getcwd()), "KalshiBot", "ui-profile")
+    os.makedirs(profile, exist_ok=True)
+    return subprocess.Popen([browser, f"--app={url}", f"--user-data-dir={profile}",
+                             "--window-size=1320,900", "--no-first-run",
+                             "--no-default-browser-check", "--disable-features=Translate"])
+
+
+def window_gone(app: "AppState", proc, started: float) -> bool:
+    """Has the user closed the app window?
+
+    Edge hands a new window to an Edge already running with the same profile (an older
+    copy's window, or one still closing after an update), and the process we started exits
+    at once. So our browser process ending only counts if it ran for a while; otherwise the
+    page's own polling decides. Hidden windows poll slowly (Edge throttles timers to about
+    once a minute), so silence only counts after 150 seconds.
+    """
+    now = time.time()
+    if app.bye_at and now - app.bye_at > 4 and app.last_seen < app.bye_at:
+        return True                                  # page closed and didn't come back (not a reload)
+    if proc is not None:
+        if proc.poll() is None:
+            return False
+        ended = getattr(proc, "_ended_at", now)
+        if ended - started > 8:
+            return True                              # our own window was closed
+    if not app.seen_once:
+        return now - started > 90                    # the window never connected
+    return now - app.last_seen > 150
+
+
 def main() -> None:
     copied = []
     if getattr(sys, "frozen", False):
         home = data_dir()            # settings, key and bets survive moves and updates
         copied = migrate(home)
         os.chdir(home)
+    other = other_instance()
+    if other:
+        same = other.get("version") == __version__
+        if same or other.get("running"):
+            # already open (or betting): bring up its window instead of starting a second copy
+            open_window(f"http://127.0.0.1:{other['port']}/?t={other['token']}")
+            return
+        try:                                          # an older copy that is idle: take over
+            requests.post(f"http://127.0.0.1:{other['port']}/api/quit",
+                          headers={"X-Token": other["token"]}, json={}, timeout=2)
+            for _ in range(40):
+                if not other_instance():
+                    break
+                time.sleep(0.25)
+        except Exception:
+            pass
     httpd, app, url = serve()
+    try:
+        port = urlparse(url).port
+        token = parse_qs(urlparse(url).query)["t"][0]
+        with open(INSTANCE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"port": port, "token": token, "pid": os.getpid(), "version": __version__}, f)
+    except OSError:
+        pass
     if copied:
         logging.getLogger("bot").warning("Moved your %s from an older version to %s.",
                                          ", ".join(copied), os.getcwd())
     threading.Thread(target=app.update_loop, daemon=True, name="updater").start()
-    browser = find_browser()
-    proc = None
-    if browser:
-        profile = os.path.join(os.environ.get("LOCALAPPDATA", os.getcwd()), "KalshiBot", "ui-profile")
-        os.makedirs(profile, exist_ok=True)
-        proc = subprocess.Popen([browser, f"--app={url}", f"--user-data-dir={profile}",
-                                 "--window-size=1320,900", "--no-first-run",
-                                 "--no-default-browser-check", "--disable-features=Translate"])
-    else:
-        webbrowser.open(url)
+    started = time.time()
+    proc = open_window(url)
     try:
-        while not app.restart.is_set():
-            if proc is not None:
-                if proc.poll() is not None:            # the app window was closed
-                    break
-            elif time.time() - app.last_seen > 180:    # plain browser tab stopped polling
+        while not app.restart.is_set() and not app.quit.is_set():
+            if proc is not None and proc.poll() is not None and getattr(proc, "_ended_at", None) is None:
+                proc._ended_at = time.time()
+            if window_gone(app, proc, started):
                 break
             time.sleep(0.3)
     except KeyboardInterrupt:
@@ -639,7 +716,15 @@ def main() -> None:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
+        if app.quit.is_set() and proc is not None and proc.poll() is None:
+            proc.terminate()
         httpd.shutdown()
+        try:
+            with open(INSTANCE_FILE, encoding="utf-8") as f:
+                if json.load(f).get("pid") == os.getpid():
+                    os.remove(INSTANCE_FILE)
+        except (OSError, ValueError):
+            pass
         if app.restart.is_set() and app.restart_exe:
             # a fresh copy of the new version (not this process's unpacked files)
             env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
