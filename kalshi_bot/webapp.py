@@ -136,6 +136,18 @@ class AppState:
         self._stopped_settle_tries: dict[str, int] = {}
 
     # --------------------------------------------------------------- updates
+    def page_closed(self) -> dict:
+        """The window's page is unloading (closed, or reloading: a reload polls again at once)."""
+        self.bye_at = time.time()
+        return {"ok": True}
+
+    def request_quit(self) -> dict:
+        """Another copy of the app (a newer version) is taking over. Never while betting."""
+        if self.runner.running:
+            return {"ok": False, "error": "The bot is running in the open window."}
+        self.quit.set()
+        return {"ok": True}
+
     def settle_loop(self) -> None:
         while True:
             time.sleep(10)

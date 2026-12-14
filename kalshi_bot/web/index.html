@@ -551,9 +551,13 @@ const TOKEN = "__TOKEN__";
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const api = async (path, body) => {
-  const r = await fetch(path, body === undefined ? {headers:{"X-Token":TOKEN}} :
-    {method:"POST", headers:{"X-Token":TOKEN,"Content-Type":"application/json"}, body:JSON.stringify(body)});
-  return r.json();
+  if (body === undefined) return (await fetch(path, {headers:{"X-Token":TOKEN}})).json();
+  try {        // actions: a failure comes back as an error message the caller shows, never silence
+    const r = await fetch(path, {method:"POST", headers:{"X-Token":TOKEN,"Content-Type":"application/json"}, body:JSON.stringify(body)});
+    return await r.json();
+  } catch (e) {
+    return {ok:false, error:"The app didn't respond. If this keeps happening, close the window and open KalshiBot again."};
+  }
 };
 const COIN = {
   KXBTC15M:{bg:"#f7931a", g:"₿"}, KXETH15M:{bg:"linear-gradient(135deg,#8a92b2,#454a75)", g:"Ξ"},
@@ -652,7 +656,8 @@ function toast(title, text, kind){
 
 /* ---------------- mode & start ---------------- */
 $$("#modeSeg button").forEach(b => b.onclick = async () => {
-  if (S && S.running) return;
+  if (b.dataset.mode === mode) return;
+  if (S && S.running) return alertSheet("Stop the bot first", "Switching modes while the bot is running isn't allowed. Press Stop, then switch.");
   const r = await api("/api/mode", {mode:b.dataset.mode});
   if (!r.ok) return alertSheet("Can't switch now", r.error);
   mode = b.dataset.mode; settings.mode = mode; if (draft) draft.mode = mode;
