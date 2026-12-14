@@ -2,7 +2,8 @@ import math
 import unittest
 
 from kalshi_bot.model import norm_cdf, prob_yes, std_cdf, student_t_cdf
-from kalshi_bot.spot import ewma_sigma
+from kalshi_bot.config import Config
+from kalshi_bot.spot import blended_sigma, ewma_sigma, long_run_sigma
 from tools import backtest as bt
 
 
@@ -77,3 +78,39 @@ class Defaults(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LongRunVolBlend(unittest.TestCase):
+    def setUp(self):
+        # 200 calm minutes (0.1% moves) then 90 wild ones (0.4% moves)
+        self.closes, px = [], 100.0
+        for k in range(291):
+            px *= math.exp((0.001 if k < 200 else 0.004) * (-1) ** k)
+            self.closes.append(px)
+
+    def test_off_by_default_equals_ewma(self):
+        self.assertEqual(Config.vol_long_weight, 0.0)
+        self.assertEqual(blended_sigma(self.closes), ewma_sigma(self.closes[-90:]))
+
+    def test_long_run_sigma(self):
+        self.assertIsNone(long_run_sigma([100.0] * 5))
+        closes = [100.0 * math.exp(0.002 * (-1) ** k) for k in range(50)]
+        self.assertAlmostEqual(long_run_sigma(closes), 0.004 / math.sqrt(60), places=9)
+
+    def test_blend_pulls_toward_long_run(self):
+        ew = blended_sigma(self.closes)
+        lr = long_run_sigma(self.closes[-241:])
+        mixed = blended_sigma(self.closes, long_weight=0.3, long_min=240)
+        self.assertLess(lr, ew)
+        self.assertTrue(lr < mixed < ew)
+        self.assertAlmostEqual(mixed, math.sqrt(0.7 * ew ** 2 + 0.3 * lr ** 2), places=12)
+
+    def test_floor_and_short_history(self):
+        self.assertIsNone(blended_sigma([100.0] * 5, long_weight=0.3))
+        self.assertEqual(blended_sigma([100.0] * 300, floor=1e-5, long_weight=0.3), 1e-5)
+
+    def test_backtest_uses_long_window(self):
+        s = bt.Series1m(0, self.closes)
+        p0, p1 = bt.Params(), bt.Params(vol_long_weight=0.3, vol_long_min=240)
+        self.assertAlmostEqual(bt.sigma_at(s, 290, p0), blended_sigma(self.closes, floor=0.2 / math.sqrt(bt.SEC_PER_YEAR)))
+        self.assertLess(bt.sigma_at(s, 290, p1), bt.sigma_at(s, 290, p0))

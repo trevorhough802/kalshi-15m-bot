@@ -39,7 +39,7 @@ if ROOT not in sys.path:
 
 from kalshi_bot.config import DEFAULT_SERIES, Config  # noqa: E402
 from kalshi_bot.model import prob_yes  # noqa: E402
-from kalshi_bot.spot import ewma_sigma  # noqa: E402
+from kalshi_bot.spot import blended_sigma  # noqa: E402
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
 CB = "https://api.exchange.coinbase.com"
@@ -225,12 +225,16 @@ class Params:
     vol_multiplier: float = Config.vol_multiplier
     basis_bps: float = Config.basis_bps
     tail_df: float = Config.tail_df   # >2: Student-t tails with this many degrees of freedom; 0 = normal
+    vol_long_weight: float = Config.vol_long_weight
+    vol_long_min: int = Config.vol_long_min
     extra: dict = field(default_factory=dict)
 
 
 def sigma_at(s: Series1m, i: int, p: Params) -> float:
     floor = p.floor_annual / math.sqrt(SEC_PER_YEAR)
-    sig = ewma_sigma(s.closes[max(0, i - p.lookback_min + 1): i + 1], p.ewma_lambda, floor)
+    n = max(p.lookback_min, p.vol_long_min + 1 if p.vol_long_weight > 0 else 0)
+    sig = blended_sigma(s.closes[max(0, i - n + 1): i + 1], p.ewma_lambda, floor, p.lookback_min,
+                        p.vol_long_weight, p.vol_long_min)
     return sig if sig is not None else floor * 2.5
 
 
@@ -311,6 +315,7 @@ VARIANTS = {
     "current": Params(),                                    # follows Config defaults
     "v1.4.2": Params(vol_multiplier=1.15, tail_df=0.0),     # model before the 2026-12-14 change
     "normal": Params(tail_df=0.0),                          # current volatility, normal tails
+    "longvol": Params(vol_long_weight=0.3, vol_long_min=240),  # 2026-12-14 13:00 test (not adopted)
 }
 
 

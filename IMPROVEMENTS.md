@@ -109,3 +109,56 @@ return), with n ∈ {1,2,5,15} and k ∈ {±0.15, ±0.3}. Every non-zero k made 
 2. Kalshi-implied volatility as an input (the market still wins at 10 and 5 minutes left). Check
    how this overlaps with the v1.5.0 self-learner, which already blends in the market mid.
 3. Seasonality fitted on 30+ days with shrinkage (a weekday/US-session factor rather than 24 hourly bins).
+
+---
+
+## 2026-12-14 13:00: blend in long-run volatility (NOT ADOPTED, off by default)
+
+This branch builds on the unmerged 12:00 branch (which carries the 07:00 harness and the
+vol 1.0 / t10 change). The baseline reproduced exactly: held-out Brier 0.11018, LL 0.33991.
+
+**Change tried.** `Config.vol_long_weight` / `vol_long_min` (new; `spot.blended_sigma`):
+`var = (1-w)·EWMA² + w·mean(r², last N min)`. With N ≤ 299 it fits in the single Coinbase call
+the live `VolEstimator` already makes. Off by default (`w = 0`). Backtest variant: `--variant longvol`.
+
+**Tuning (training split only).** It's a flat plateau. N ∈ {180, 240, 299} × w ∈ {0.2 … 0.5}:
+training Brier 0.10571–0.10581 against a base of 0.10590, and LL 0.32304–0.32352 against 0.32376.
+I took the pre-registered N=240, w=0.3: training Brier 0.10590 → 0.10572, LL 0.32376 → 0.32304.
+
+**Held-out (6,384 evaluations), before → after:**
+
+| | before (EWMA only) | after (w 0.3, N 240) |
+|---|---|---|
+| Brier | **0.11018** | 0.11020 |
+| Log loss | 0.33991 | **0.33952** |
+| ECE | **0.0140** | 0.0198 |
+| 600 s left: Brier / LL / ECE | 0.19033 / 0.56335 / 0.030 | 0.19041 / 0.56299 / 0.036 |
+| 300 s left | 0.13241 / 0.40927 / 0.015 | 0.13206 / 0.40729 / 0.018 |
+| 120 s left | 0.08028 / 0.25821 / 0.016 | 0.08034 / 0.25770 / 0.019 |
+| 60 s left | 0.03770 / 0.12880 / 0.019 | 0.03799 / 0.13010 / 0.022 |
+| BTC / ETH / SOL / XRP Brier | .10629 / .10400 / .11742 / .11301 | .10664 / .10460 / .11703 / .11253 |
+
+- Mixed results. It helped SOL and XRP and hurt BTC and ETH. It helped the newer half of the
+  held-out period and hurt the older half.
+- Bootstrap over markets: Brier improved in 46% of resamples and LL in 71%. Neither is significant.
+- Calibration error rose in every time bucket. **Verdict: rejected.** Both Brier and LL had to
+  improve and calibration must not get worse. The code stays in place, switched off, for future
+  re-tests on more data.
+
+**Side observation (no changes made).** The held-out calibration table, both before and after,
+shows the model is still a little *under-confident* in the middle bins. Rounds priced 0.2–0.3
+went UP 20–22% of the time, and rounds at 0.7–0.8 went UP 79–80%. On training, vol_multiplier
+0.95 also scored better than 1.0 (with the blend: Brier 0.10569, LL 0.32257). This may be a sign
+that 2 weeks of history isn't enough to pin down the scale, so test it on more data first.
+
+**Next ideas, ranked**
+1. **Re-fit vol_multiplier and tail_df on a longer window (30+ days)**, using the same 70/30 split.
+   Two runs now hint at residual under-confidence (vm 0.95 on training; mid-bin calibration on
+   held-out). With more data, the scale estimate is less noisy. Score it on held-out only once.
+2. **Market blend / implied volatility.** The market still beats the model at 600 s
+   (0.18896 vs 0.19033) and 300 s (0.13022 vs 0.13241). Fit
+   `logit p = a·logit(model) + b·logit(mid)` on training. Check how it overlaps with the v1.5.0
+   self-learner, which already blends in the mid.
+3. **Horizon-dependent vol scale.** The blend helped at 300 s and hurt at 60 s. A single
+   per-horizon factor (one for tau > 120 s, one for tau ≤ 120 s), fitted on training, is a
+   2-parameter way to get at the same effect.

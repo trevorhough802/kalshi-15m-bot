@@ -74,6 +74,8 @@ class Bot:
         self.use_kalshi_ws = cfg.feed == "kalshi" or (cfg.feed == "auto" and self.kalshi.authenticated)
         self.ledger = Ledger(cfg.db_path)
         self.states = {s: SeriesState(s, p) for s, p in cfg.series.items()}
+        for st in self.states.values():
+            st.vol.long_weight, st.vol.long_min = cfg.vol_long_weight, cfg.vol_long_min
         self.books: dict[str, OrderBook] = {}
         self.ticker_series: dict[str, str] = {}
         self.ws: KalshiWS | None = None

@@ -49,6 +49,8 @@ class Config:
     # under-confident; 1.0 with mild Student-t tails scored best (see IMPROVEMENTS.md).
     vol_multiplier: float = 1.0            # >1 = assume bigger price swings (less confident)
     tail_df: float = 10.0                  # Student-t degrees of freedom for price moves; 0 = normal
+    vol_long_weight: float = 0.0           # blend this share of long-run variance into the EWMA vol; 0 = off
+    vol_long_min: int = 240                # long-run variance window, minutes (<= 299: one Coinbase call)
     fee_rate: float = 0.07                 # Kalshi quadratic taker fee coefficient
 
     # --- entry rules
