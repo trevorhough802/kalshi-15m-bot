@@ -38,7 +38,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from kalshi_bot.config import DEFAULT_SERIES, Config  # noqa: E402
-from kalshi_bot.model import prob_yes  # noqa: E402
+from kalshi_bot.model import horizon_vol_scale, prob_yes  # noqa: E402
 from kalshi_bot.spot import blended_sigma  # noqa: E402
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
@@ -260,6 +260,7 @@ class Params:
     vol_multiplier: float = Config.vol_multiplier
     basis_bps: float = Config.basis_bps
     tail_df: float = Config.tail_df   # >2: Student-t tails with this many degrees of freedom; 0 = normal
+    vol_multiplier_short: float = Config.vol_multiplier_short
     vol_long_weight: float = Config.vol_long_weight
     vol_long_min: int = Config.vol_long_min
     learn_basis: bool = Config.learn_basis      # remove the learned Coinbase-vs-index gap (no-key mode)
@@ -278,7 +279,7 @@ def sigma_at(s: Series1m, i: int, p: Params) -> float:
 
 def predict(r: Row, bars: dict[str, Series1m], p: Params) -> float:
     s = bars[r.series]
-    sigma = sigma_at(s, r.idx, p) * p.vol_multiplier
+    sigma = sigma_at(s, r.idx, p) * p.vol_multiplier * horizon_vol_scale(r.tau, p.vol_multiplier_short)
     spot = r.spot
     if p.learn_basis:
         spot /= 1 + s.learned_bias(r.close_ts - r.tau, p.basis_window, p.basis_prior_n) * 1e-4
@@ -358,6 +359,7 @@ VARIANTS = {
     "nobasis": Params(learn_basis=False),                   # harness before 2026-12-14 14:00 (no learned gap)
     "v1.4.2": Params(vol_multiplier=1.15, tail_df=0.0),     # model before the 2026-12-14 change
     "normal": Params(tail_df=0.0),                          # current volatility, normal tails
+    "noshort": Params(vol_multiplier_short=1.0),          # before 2026-12-14 17:00 (no near-close vol scale)
     "longvol": Params(vol_long_weight=0.3, vol_long_min=240),  # 2026-12-14 13:00 test (not adopted)
 }
 
@@ -386,6 +388,7 @@ def main(argv=None) -> None:
         base = VARIANTS[a.variant]
         for name, vals in (("tail_df", (0.0, 3.0, 4.0, 5.0, 6.0, 8.0, 12.0)),
                            ("vol_multiplier", (0.9, 1.0, 1.05, 1.1, 1.15, 1.2, 1.3)),
+                           ("vol_multiplier_short", (0.75, 0.8, 0.85, 0.9, 0.95, 1.0)),
                            ("basis_window", (10, 25, 50, 100, 200, 400, 800)),
                            ("basis_prior_n", (0.0, 5.0, 10.0, 25.0, 50.0))):
             for v, b, ll in grid(train, bars, base, name, vals):

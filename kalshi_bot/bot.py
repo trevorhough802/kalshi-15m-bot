@@ -17,7 +17,7 @@ from .feeds import CoinbaseWS, KalshiWS, SpotState
 from .guards import jump_z, quiet_reason, realized_sigma
 from .learner import LEDGER_GROUP, Learner
 from .ledger import Ledger, utc_day_start
-from .model import AVG_WINDOW_S, prob_yes, taker_fee
+from .model import AVG_WINDOW_S, horizon_vol_scale, prob_yes, taker_fee
 from .spot import VolEstimator
 from .strategy import Exit, Quote, Signal, evaluate, evaluate_exit
 
@@ -483,6 +483,7 @@ class Bot:
         if tau <= 0:
             return
         sigma, _ = self.sigma_for(st, now)
+        sigma *= horizon_vol_scale(tau, cfg.vol_multiplier_short)
         realized, realized_n = (None, None)
         if tau <= AVG_WINDOW_S:
             realized, realized_n = self.realized_minute(st, now)

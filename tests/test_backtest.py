@@ -146,3 +146,54 @@ class LearnedBasis(unittest.TestCase):
     def test_config_window_default(self):
         self.assertEqual(Config().basis_window, 100)
         self.assertEqual(bt.Params().basis_window, Config().basis_window)
+
+
+class NearCloseVolScale(unittest.TestCase):
+    def test_ramp(self):
+        from kalshi_bot.model import horizon_vol_scale as h
+        self.assertEqual(h(600, 0.85), 1.0)
+        self.assertEqual(h(300, 0.85), 1.0)
+        self.assertAlmostEqual(h(210, 0.85), 0.925)
+        self.assertEqual(h(120, 0.85), 0.85)
+        self.assertEqual(h(5, 0.85), 0.85)
+        self.assertEqual(h(60, 1.0), 1.0)                 # 1.0 = off at every horizon
+
+    def test_default_and_backtest_follow_config(self):
+        self.assertEqual(Config().vol_multiplier_short, 0.85)
+        self.assertEqual(bt.Params().vol_multiplier_short, Config().vol_multiplier_short)
+        self.assertEqual(bt.VARIANTS["noshort"].vol_multiplier_short, 1.0)
+
+    def test_predict_scales_sigma_near_close(self):
+        closes = [100.0 + 0.05 * ((k * 7) % 5) for k in range(200)]
+        bars = {"S": bt.Series1m(0, closes)}
+        r = bt.Row("S", "T", 0, 60, 100.1, 100.0, 150, 1, None)
+        p = bt.Params(learn_basis=False)
+        sig = bt.sigma_at(bars["S"], 150, p) * p.vol_multiplier * 0.85
+        self.assertAlmostEqual(bt.predict(r, bars, p),
+                               prob_yes(100.0, 100.1, 60.0, sig, None, p.basis_bps, tail_df=p.tail_df))
+
+    def test_bot_uses_the_scale(self):
+        import asyncio
+        import os
+        import tempfile
+        import time
+        from kalshi_bot.bot import Bot
+        from kalshi_bot.strategy import Quote
+
+        def p_for(short):
+            cfg = Config(mode="paper", db_path=os.path.join(tempfile.mkdtemp(), "e.db"),
+                         series={"KXBTC15M": "BTC-USD"}, quiet_times_et="", self_learn=False,
+                         learn_basis=False, vol_multiplier_short=short, min_edge=0.99)
+            bot = Bot(cfg)
+            st = bot.states["KXBTC15M"]
+            now = time.time()
+            st.vol.sigma = 1e-4
+            st.spot.set(100.05)
+            st.ticker = "T"
+            st.rest_quote = Quote("T", now - 800, now + 100, 100.0, 0.50, 0.52, 50, 50)
+            st.rest_quote_ts = time.time()
+            asyncio.run(bot.evaluate_once(st, time.time()))
+            bot.ledger.db.close()
+            return st.view["p"]
+
+        self.assertGreater(p_for(0.85), p_for(1.0) + 0.01)   # tighter vol near close: more confident

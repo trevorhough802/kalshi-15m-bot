@@ -49,6 +49,9 @@ class Config:
     # under-confident; 1.0 with mild Student-t tails scored best (see IMPROVEMENTS.md).
     vol_multiplier: float = 1.0            # >1 = assume bigger price swings (less confident)
     tail_df: float = 10.0                  # Student-t degrees of freedom for price moves; 0 = normal
+    # Near the close the model was over-dispersed: an extra scale with <= 2 min left (linear ramp
+    # from 5 min) improved held-out Brier 0.10900 -> 0.10875 (30-day backtest). 1.0 = off.
+    vol_multiplier_short: float = 0.85
     vol_long_weight: float = 0.0           # blend this share of long-run variance into the EWMA vol; 0 = off
     vol_long_min: int = 240                # long-run variance window, minutes (<= 299: one Coinbase call)
     fee_rate: float = 0.07                 # Kalshi quadratic taker fee coefficient

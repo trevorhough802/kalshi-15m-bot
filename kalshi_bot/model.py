@@ -105,6 +105,21 @@ def prob_yes(spot: float, strike: float, tau_s: float, sigma_per_s: float,
     return 1.0 - std_cdf((strike - mean) / math.sqrt(var), tail_df)
 
 
+def horizon_vol_scale(tau_s: float, short_mult: float = 1.0,
+                      short_tau_s: float = 120.0, long_tau_s: float = 300.0) -> float:
+    """Volatility multiplier by time to close, relative to the base vol_multiplier.
+
+    1.0 with long_tau_s or more left, `short_mult` with short_tau_s or less left, linear in
+    between (so the price doesn't jump as a round crosses a boundary). short_mult = 1 is off.
+    """
+    if short_mult == 1.0 or tau_s >= long_tau_s:
+        return 1.0
+    if tau_s <= short_tau_s:
+        return short_mult
+    w = (tau_s - short_tau_s) / (long_tau_s - short_tau_s)
+    return short_mult + w * (1.0 - short_mult)
+
+
 def taker_fee(price: float, count: int, fee_rate: float = 0.07) -> float:
     """Kalshi quadratic taker fee, rounded up to the cent (conservative)."""
     raw = fee_rate * count * price * (1.0 - price)

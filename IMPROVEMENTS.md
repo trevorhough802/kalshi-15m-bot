@@ -229,3 +229,63 @@ plateau, so nothing changes.**
 3. **Market blend at 5–10 minutes left.** The market still wins there (held-out 600 s: 0.19759 vs 0.19940).
    The v1.5.0 self-learner already blends the mid live, so first measure the learner's `a, b, c` in the
    harness (a walk-forward refit) rather than adding a second blend.
+
+---
+
+## 2026-12-14 17:00: separate volatility scale near the close (ADOPTED)
+
+This branch builds on the unmerged 14:00 branch (which carries 07:00, 12:00 and 13:00). All 105 tests pass.
+The baseline reproduced exactly: held-out Brier 0.10900, LL 0.33381 (30 days, `--variant current`).
+
+**Change.** New `Config.vol_multiplier_short = 0.85` (`model.horizon_vol_scale`). With 2 minutes or less
+left, the volatility is multiplied by 0.85 on top of `vol_multiplier`. Between 5 and 2 minutes left, it ramps
+linearly from 1.0 to 0.85, so the price doesn't jump at a boundary. With 5+ minutes left, nothing changes.
+`1.0` = off. The bot applies it in `evaluate_once`, so entries, exits (the 0.7×–1.6× scenario band is applied on top)
+and snapshots all use it. Backtest variant for the old model: `--variant noshort`. It's not in the Settings page.
+
+**Tuning (training split only, 31,904 evaluations).** The training Brier/LL were 0.10520 / 0.32278 at 1.0,
+0.10506 / 0.32207 at 0.9, **0.10503 / 0.32197 at 0.85** (best), 0.10503 / 0.32206 at 0.8 and 0.10506 / 0.32240 at 0.75.
+All four coins improved on training. The result is the same if basis_bps is 1.0 instead of 2.0 (best: 0.85–0.9), so it isn't
+just standing in for the feed-noise term.
+
+**Cross-check on the user's own paper snapshots** (`bot.db`, 192 settled rounds, live sigma including the
+5-second vol; read-only). These use rows with 60–120 s left (806 rows), shown as Brier / LL:
+0.06374 / 0.21460 → 0.06205 / 0.20589. Rows with 120–300 s left: 0.10916 / 0.34538 → 0.10850 / 0.34188. The direction is the same whether
+the recorded sigma is taken as-is or divided by the old 1.15. This is a small, correlated sample, so it's supporting evidence only.
+
+**Held-out (13,680 evaluations), before → after:**
+
+| | before (no near-close scale) | after (0.85) |
+|---|---|---|
+| Brier | 0.10900 | **0.10875** |
+| Log loss | 0.33381 | **0.33275** |
+| ECE (all buckets pooled) | **0.0055** | 0.0073 |
+| 600 s left: Brier / LL / ECE | 0.19940 / 0.58432 / 0.017 | unchanged |
+| 300 s left | 0.13414 / 0.41241 / 0.017 | unchanged |
+| 120 s left | 0.07118 / 0.23179 / 0.018 | **0.07086 / 0.23099 / 0.011** |
+| 60 s left | 0.03128 / 0.10671 / 0.020 | **0.03061 / 0.10328 / 0.012** |
+| BTC Brier / LL | .10834 / .33287 | .10796 / .33173 |
+| ETH | .10278 / .31745 | .10250 / .31560 |
+| SOL | .11214 / .34474 | .11206 / .34505 |
+| XRP | .11273 / .34017 | .11250 / .33862 |
+
+- Calibration error fell in both affected buckets (120 s: 0.018 → 0.011; 60 s: 0.020 → 0.012) and is unchanged elsewhere.
+  The pooled ECE rose only because the per-bucket errors no longer offset each other when pooled. No single bucket got worse.
+- Bootstrap over markets (2,000 resamples): Brier improved in 100% of them and LL in 99.8%. It also held in both halves of the held-out period
+  (Brier 0.10761 → 0.10732 and 0.11038 → 0.11017).
+- Per coin: Brier improved for all four. Log loss improved for BTC, ETH and XRP. SOL's log loss is 0.0003 worse, which is noise.
+- On rows with a two-sided Kalshi quote, at 120 s and 60 s left the model's Brier went 0.08144 → 0.08107 and 0.05836 → 0.05712. The market
+  scores 0.07930 and 0.05453 on those same rows.
+
+**Risk note for the user.** In the last 2 minutes the model is now a bit more confident, so it may find a 4¢ edge
+slightly more often in that window (`skip_last_s = 20` still blocks the final 20 s). Bet sizes, limits, Kelly
+fraction and `min_edge` are unchanged. Set `vol_multiplier_short` to 1.0 to turn this off.
+
+**Next ideas, ranked**
+1. **Market blend at 5–10 minutes left.** This is the largest remaining gap (held-out 600 s: model 0.19940 vs market
+   0.19759; 300 s: 0.13414 vs 0.13240). First run a walk-forward refit of the v1.5.0 self-learner's `a, b, c` in the harness, to measure what the bot
+   already does live before adding anything.
+2. **A faster-adapting feed gap**: an EW mean (half-life ~50 rounds) instead of the 100-round flat mean. The gap drifted
+   from −1.5 bps to 0 within the month, and the flat mean lags it.
+3. **Vol scale at 5–10 minutes.** On training, 600 s preferred about 1.05. This would be a mirror image of today's change,
+   for example a linear ramp in tau. Try it only together with idea 1, since the market blend may absorb it.
