@@ -133,6 +133,14 @@ svg.i{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-widt
 .banner.warn{background:var(--orange-tint)} .banner.warn svg{color:var(--orange)}
 .banner.real{background:var(--red-tint)} .banner.real svg{color:var(--red)}
 .banner .grow{flex:1}
+.banner.update{background:var(--green-tint)} .banner.update svg{color:var(--green)}
+.upbar{height:4px;border-radius:3px;background:var(--sunken);overflow:hidden;margin-top:7px;width:220px}
+.upbar i{display:block;height:100%;background:var(--accent);transition:width .3s var(--ease)}
+#verInfo{cursor:default} #verInfo.has{color:var(--green);cursor:pointer;font-weight:600}
+.restarting{position:fixed;inset:0;z-index:200;display:grid;place-items:center;background:var(--bg);text-align:center}
+.restarting .spin{width:34px;height:34px;border-radius:50%;border:3px solid var(--sunken);border-top-color:var(--accent);
+  animation:spin .8s linear infinite;margin:0 auto 18px}
+@keyframes spin{to{transform:rotate(360deg)}}
 
 /* ---------- tiles ---------- */
 .tiles{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin-bottom:22px}
@@ -345,6 +353,7 @@ td.r,th.r{text-align:right}
     </nav>
     <div class="side-foot">
       <div id="feedInfo">Not running</div>
+      <div id="verInfo" onclick="go('settings')"></div>
       <div class="row"><span>Appearance</span><button class="theme-btn" id="themeBtn">Auto</button></div>
     </div>
   </aside>
@@ -366,6 +375,7 @@ td.r,th.r{text-align:right}
     <div class="content" id="content">
       <!-- OVERVIEW -->
       <section class="page active" id="page-overview">
+        <div id="updateBanner"></div>
         <div id="modeBanner"></div>
         <div class="tiles">
           <div class="tile"><div class="lbl">Balance <span class="help" data-tip="Practice: your simulated money (starting balance plus profit, minus money in open bets). Demo and Real: your Kalshi cash balance.">?</span></div><div class="val num" id="tBalance">-</div><div class="foot" id="tBalanceF">&nbsp;</div></div>
@@ -709,11 +719,66 @@ function renderBanner(){
   else b.innerHTML = `<div class="banner info">${ICON.shield}<div class="grow"><b>Practice mode</b>: pretend money, live prices. Nothing real is bought.</div></div>`;
 }
 
+/* ---------------- updates ---------------- */
+function updateText(){
+  const u = S && S.update; if (!u) return "";
+  if (!u.can_install) return "Running from source code: updates come from git, not the app.";
+  return {idle:"Checks for updates when the app opens.", checking:"Checking for updates...",
+    current:u.message || "You're up to date.", available:`Version ${u.version} is available.`,
+    downloading:`Downloading version ${u.version}... ${Math.round(u.progress*100)}%`,
+    ready:`Version ${u.version} is downloaded and ready.`, error:u.message}[u.status] || "";
+}
+function updateBtnLabel(){
+  const u = S && S.update;
+  return u && (u.status === "ready" || u.status === "available") ? "Restart to Update" : "Check for Updates";
+}
+let lastUpKey = "";
+function renderUpdate(st){
+  const u = st.update || {};
+  if (st.restarting) {
+    if (!$(".restarting")) document.body.insertAdjacentHTML("beforeend",
+      `<div class="restarting"><div><div class="spin"></div><b style="font-size:17px">Installing version ${esc(u.version || "")}</b>
+       <div style="color:var(--text-2);margin-top:6px">Kalshi Bot will reopen in a few seconds.</div></div></div>`);
+    return;
+  }
+  const v = $("#verInfo");
+  const has = u.status === "ready" || u.status === "available";
+  v.textContent = has ? `Update ${u.version} available` : (u.current ? `Version ${u.current}` : "");
+  v.classList.toggle("has", has);
+  const key = [u.status, u.version, Math.round((u.progress||0)*20), st.running].join("|");
+  if (key === lastUpKey) return; lastUpKey = key;
+  const b = $("#updateBanner");
+  if (u.can_install && (u.status === "ready" || u.status === "available" || u.status === "downloading")) {
+    const notes = esc((u.notes || "").split("\n").find(l => l.startsWith("- ")) || "").replace(/^- /, "").replace(/\*\*/g, "");
+    b.innerHTML = `<div class="banner update">${ICON.info}<div class="grow"><b>Kalshi Bot ${esc(u.version)} is ${u.status === "downloading" ? "downloading" : "ready"}.</b>
+      ${st.running ? "It installs when you stop the bot, or the next time you open the app." : "Restart now to install it (takes a few seconds)."}
+      ${notes ? `<div style="color:var(--text-2);margin-top:3px">New: ${notes}</div>` : ""}
+      ${u.status === "downloading" ? `<div class="upbar"><i style="width:${Math.round(u.progress*100)}%"></i></div>` : ""}</div>
+      ${u.status !== "downloading" && !st.running ? `<button class="btn btn-primary" onclick="updateAction()">Restart to Update</button>` : ""}</div>`;
+  } else b.innerHTML = "";
+  const m = $("#upMsg"); if (m) { m.textContent = updateText(); $("#upBtn").textContent = updateBtnLabel(); }
+}
+async function updateAction(){
+  const u = S && S.update;
+  if (u && (u.status === "ready" || u.status === "available")) {
+    if (S.running) return alertSheet("Stop the bot first", "Updates install while the bot is stopped, so no bet is interrupted.");
+    $("#upBtn") && ($("#upBtn").textContent = "Installing...");
+    const r = await api("/api/update/install", {});
+    if (!r.ok) alertSheet("Couldn't install the update", r.error);
+  } else {
+    $("#upMsg") && ($("#upMsg").textContent = "Checking for updates...");
+    const r = await api("/api/update/check", {});
+    S.update = r.update; lastUpKey = ""; renderUpdate(S);
+    if (r.update && r.update.status === "current") toast("You're up to date", `Version ${r.update.current} is the latest.`, "bet");
+  }
+}
+
 /* ---------------- polling ---------------- */
 async function poll(){
   let st;
   try { st = await api("/api/state?since=" + lastLog); } catch(e) { setOffline(); return; }
   S = st; clockSkew = st.now - Date.now()/1000;
+  renderUpdate(st);
   if (st.mode !== mode) { mode = st.mode; segSet($("#modeSeg"), "mode", mode); renderBanner(); }
   // toolbar
   const status = $("#status");
@@ -892,6 +957,14 @@ function renderSettings(){
         <input class="field" id="f-quiet" style="width:130px" value="${esc(d.quiet_times_et || "")}" placeholder="08:30"></div>
     </div>
 
+    <div class="group-t">Updates</div>
+    <div class="group">
+      <div class="srow"><div class="lab"><b>Version ${S && S.update ? S.update.current : ""}</b><span id="upMsg">${updateText()}</span></div>
+        <button class="btn btn-plain" id="upBtn">${updateBtnLabel()}</button></div>
+      <div class="srow"><div class="lab"><b>Install updates automatically</b><span>New versions download in the background and install the next time you open the app. Updates use this PC's GitHub sign-in; no keys needed.</span></div>
+        <label class="switch"><input type="checkbox" id="f-auto_update" ${d.auto_update !== false ? "checked" : ""}><i></i></label></div>
+    </div>
+
     <button class="disclosure ${advOpen ? "open" : ""}" id="advBtn">${ICON.chev}Advanced settings</button>
     <div id="adv" style="display:${advOpen ? "block" : "none"}">
       <div class="group" style="margin-top:10px">
@@ -905,6 +978,8 @@ function renderSettings(){
   segSet($("#presetSeg"), "p", preset);
   $("#f-key_id").oninput = e => { draft.key_id = e.target.value; dirty(); };
   $("#f-early_exit").onchange = e => { draft.early_exit = e.target.checked; dirty(); };
+  $("#f-auto_update").onchange = e => { draft.auto_update = e.target.checked; dirty(); };
+  $("#upBtn").onclick = updateAction;
   $("#f-quiet").oninput = e => { draft.quiet_times_et = e.target.value; dirty(); };
   $$("#keyEnv button").forEach(b => b.onclick = () => { draft.key_env = b.dataset.v; segSet($("#keyEnv"), "v", b.dataset.v); dirty(); });
   $$("#presetSeg button").forEach(b => b.onclick = () => { if (b.dataset.p === "Custom") return;
@@ -919,7 +994,7 @@ function renderSettings(){
   $("#testConn").onclick = testConn;
 }
 function isDirty(){
-  const keys = ["key_id","key_env","coins","early_exit","quiet_times_et","max_cost_per_market","max_cost_per_window","daily_loss_limit","paper_bankroll","kelly_fraction", ...settings.advanced.map(a => a.name)];
+  const keys = ["key_id","key_env","coins","early_exit","quiet_times_et","auto_update","max_cost_per_market","max_cost_per_window","daily_loss_limit","paper_bankroll","kelly_fraction", ...settings.advanced.map(a => a.name)];
   return keys.some(k => JSON.stringify(draft[k]) !== JSON.stringify(settings[k]));
 }
 function dirty(){ $("#savebar").classList.toggle("show", isDirty()); }

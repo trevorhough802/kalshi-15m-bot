@@ -24,8 +24,9 @@ from urllib.parse import parse_qs, urlparse
 
 from cryptography.hazmat.primitives import serialization
 
-from . import clock
+from . import __version__, clock
 from . import settings as S
+from .updater import CHECK_EVERY_S, Updater, cleanup_old
 from .bot import Bot, friendly_kalshi_error
 from .client import KalshiClient
 from .ledger import Ledger
@@ -118,6 +119,55 @@ class AppState:
         fh.setLevel(logging.WARNING)
         fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
         root.addHandler(fh)
+        self.updater = Updater()
+        self.restart = threading.Event()       # set after an update is installed
+        self.restart_exe: str | None = None
+        self.started = time.time()
+
+    # --------------------------------------------------------------- updates
+    def update_loop(self) -> None:
+        """Check at launch and every 6 hours. Installs by itself only right after launch,
+        while the bot isn't running; later it downloads and waits for 'Restart to update'."""
+        up = self.updater
+        cleanup_old()
+        time.sleep(2)
+        while True:
+            auto = self.settings.get("auto_update", True)
+            if up.exe:
+                up.check()
+                if auto and up.status == "available":
+                    up.download()
+                if (auto and up.status == "ready" and not self.runner.running
+                        and time.time() - self.started < 120):
+                    try:
+                        self._install_and_restart()
+                        return
+                    except Exception as e:  # keep running the current version
+                        log.error("update install failed: %s", e)
+            time.sleep(CHECK_EVERY_S)
+
+    def _install_and_restart(self) -> None:
+        self.restart_exe = self.updater.install()
+        self.restart.set()
+
+    def check_update(self) -> dict:
+        v = self.updater.check()
+        return {"ok": v["status"] != "error", "update": v}
+
+    def install_update(self) -> dict:
+        up = self.updater
+        if self.runner.running:
+            return {"ok": False, "error": "Stop the bot first, then install the update."}
+        if up.exe is None:
+            return {"ok": False, "error": "Updates install only in the KalshiBot.exe app."}
+        if up.status not in ("ready", "available"):
+            up.check()
+        if up.status == "available" and not up.download():
+            return {"ok": False, "error": up.message}
+        if up.status != "ready":
+            return {"ok": False, "error": up.message or "No update to install."}
+        self._install_and_restart()
+        return {"ok": True}
 
     # ---------------------------------------------------------------- state
     def public_settings(self) -> dict:
@@ -172,6 +222,8 @@ class AppState:
             "verdict": {**cal, "target": VERDICT_TARGET},
             "log": self.logbuf.since(since),
             "detail_log": logging.getLogger().level <= logging.INFO,
+            "update": self.updater.view(),
+            "restarting": self.restart.is_set(),
         }
 
     def bets(self, mode: str) -> list[dict]:
@@ -233,6 +285,8 @@ class AppState:
                     s[k] = float(form[k])
                 except (TypeError, ValueError):
                     errors.append(f"'{form[k]}' is not a number.")
+        if "auto_update" in form:
+            s["auto_update"] = bool(form["auto_update"])
         if "early_exit" in form:
             s["early_exit"] = bool(form["early_exit"])
         if "quiet_times_et" in form:
@@ -373,6 +427,8 @@ def make_handler(app: AppState, token: str, port_ref: list):
                 "/api/test-connection": lambda: app.test_connection(body),
                 "/api/detail-log": lambda: app.set_detail_log(bool(body.get("on"))),
                 "/api/onboarded": app.finish_onboarding,
+                "/api/update/check": app.check_update,
+                "/api/update/install": app.install_update,
                 "/api/open-folder": lambda: (os.startfile(os.getcwd()) if os.name == "nt" else None,
                                              {"ok": True})[1],
             }
@@ -418,6 +474,7 @@ def main() -> None:
     if getattr(sys, "frozen", False):
         os.chdir(os.path.dirname(sys.executable))
     httpd, app, url = serve()
+    threading.Thread(target=app.update_loop, daemon=True, name="updater").start()
     browser = find_browser()
     proc = None
     if browser:
@@ -429,17 +486,33 @@ def main() -> None:
     else:
         webbrowser.open(url)
     try:
-        if proc is not None:
-            proc.wait()  # the app window was closed
-        else:  # plain browser tab: exit when the page stops polling for a while
-            while time.time() - app.last_seen < 180:
-                time.sleep(5)
+        while not app.restart.is_set():
+            if proc is not None:
+                if proc.poll() is not None:            # the app window was closed
+                    break
+            elif time.time() - app.last_seen > 180:    # plain browser tab stopped polling
+                break
+            time.sleep(0.3)
     except KeyboardInterrupt:
         pass
     finally:
         if app.runner.running:
             app.runner.stop(wait=8)
+        if app.restart.is_set():
+            time.sleep(1.5)                            # let the window show "Restarting..."
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         httpd.shutdown()
+        if app.restart.is_set() and app.restart_exe:
+            # a fresh copy of the new version (not this process's unpacked files)
+            env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+            flags = 0x00000008 | 0x00000200 if os.name == "nt" else 0   # DETACHED_PROCESS | NEW_PROCESS_GROUP
+            subprocess.Popen([app.restart_exe], cwd=os.path.dirname(app.restart_exe), env=env,
+                             creationflags=flags, close_fds=True)
 
 
 if __name__ == "__main__":

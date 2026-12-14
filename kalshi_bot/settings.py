@@ -60,6 +60,7 @@ DEFAULTS = {
     **{name: getattr(Config(), name) for name, *_ in ADVANCED},
     "early_exit": True,
     "quiet_times_et": "08:30",
+    "auto_update": True,
     "first_run": True,
 }
 
