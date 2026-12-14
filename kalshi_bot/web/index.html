@@ -1295,7 +1295,7 @@ function onboard(i = 0){
 (async function boot(){
   settings = await api("/api/settings");
   settings.defaults_snapshot = {...settings.presets.Balanced, paper_bankroll:500, max_contracts_per_order:50, max_entries_per_market:3,
-    entry_cooldown_s:20, skip_first_s:60, skip_last_s:20, min_price:.05, max_price:.95, min_spread_ok:.06, vol_multiplier:1.15,
+    entry_cooldown_s:20, skip_first_s:60, skip_last_s:20, min_price:.05, max_price:.95, min_spread_ok:.06, vol_multiplier:1.0,
     coins:Object.keys(COIN)};
   draft = structuredClone(settings);
   mode = settings.mode;

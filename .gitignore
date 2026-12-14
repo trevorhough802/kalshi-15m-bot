@@ -17,3 +17,4 @@ dist/
 settings.json
 app.log
 STOP
+tools/cache/

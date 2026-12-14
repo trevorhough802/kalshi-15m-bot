@@ -45,7 +45,10 @@ class Config:
     # --- model
     basis_bps: float = 2.0                 # Coinbase vs. CF RTI tracking noise (no-key mode)
     basis_bps_index: float = 0.3           # residual noise when streaming the CF index itself
-    vol_multiplier: float = 1.15           # >1 = more conservative (fatter tails)
+    # Backtest (tools/backtest.py, 14 days x 4 coins, held-out newest 30%): 1.15 made the model
+    # under-confident; 1.0 with mild Student-t tails scored best (see IMPROVEMENTS.md).
+    vol_multiplier: float = 1.0            # >1 = assume bigger price swings (less confident)
+    tail_df: float = 10.0                  # Student-t degrees of freedom for price moves; 0 = normal
     fee_rate: float = 0.07                 # Kalshi quadratic taker fee coefficient
 
     # --- entry rules
