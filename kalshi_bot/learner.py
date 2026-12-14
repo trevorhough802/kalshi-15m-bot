@@ -170,11 +170,12 @@ class Learner:
         return db
 
     # ------------------------------------------------------------- use
-    def adjust(self, p: float, yes_bid: float, yes_ask: float) -> float:
-        """The probability the bot should use: learned when proven, else the raw model."""
+    def adjust(self, p: float, yes_bid: float, yes_ask: float, fallback=None) -> float:
+        """The probability the bot should use: learned when proven, else the raw model
+        (or `fallback(p, yes_bid, yes_ask)`, e.g. the static market blend, when given)."""
         params, active = self.params, self.active     # one consistent read (refits swap these)
         if not active or not (0 < yes_bid <= yes_ask < 1):
-            return p
+            return fallback(p, yes_bid, yes_ask) if fallback else p
         return apply(params, p, (yes_bid + yes_ask) / 2)
 
     # ---------------------------------------------------------- learn

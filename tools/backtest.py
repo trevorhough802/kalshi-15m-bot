@@ -37,8 +37,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from kalshi_bot import learner  # noqa: E402
 from kalshi_bot.config import DEFAULT_SERIES, Config  # noqa: E402
-from kalshi_bot.model import horizon_vol_scale, prob_yes  # noqa: E402
+from kalshi_bot.model import horizon_vol_scale, market_blend, prob_yes  # noqa: E402
 from kalshi_bot.spot import blended_sigma  # noqa: E402
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
@@ -266,6 +267,8 @@ class Params:
     learn_basis: bool = Config.learn_basis      # remove the learned Coinbase-vs-index gap (no-key mode)
     basis_window: int = Config.basis_window
     basis_prior_n: float = Config.basis_prior_n
+    market_blend_model: float = Config.market_blend_model   # static market blend (two-sided book only)
+    market_blend_mid: float = Config.market_blend_mid
     extra: dict = field(default_factory=dict)
 
 
@@ -334,8 +337,91 @@ def score(rows: list[Row], ps: list[float]) -> dict:
     return res
 
 
+def blended(r: Row, raw: float, p: Params) -> float:
+    """What the bot uses when the self-learner is not active: the static market blend (if on)."""
+    if r.mid is None:
+        return raw
+    return market_blend(raw, r.mid, r.mid, p.market_blend_model, p.market_blend_mid)
+
+
 def evaluate(rows: list[Row], bars: dict, p: Params) -> dict:
-    return score(rows, [predict(r, bars, p) for r in rows])
+    return score(rows, [blended(r, predict(r, bars, p), p) for r in rows])
+
+
+# ------------------------------------------------------------------ self-learner, walk-forward
+def _fit_np(x1, x2, y, w, start, ridge):
+    """learner.fit, vectorised with numpy (same Newton steps, ridge and bounds)."""
+    import numpy as np
+    prior = np.array(learner.PRIOR)
+    th = np.array(start, dtype=float)
+    X = np.stack([np.ones_like(x1), x1, x2], axis=1)
+    for _ in range(25):
+        z = X @ th
+        p = 1.0 / (1.0 + np.exp(-z))
+        g = ridge * (th - prior) + X.T @ (w * (p - y))
+        h = ridge * np.eye(3) + (X * (w * p * (1 - p))[:, None]).T @ X
+        try:
+            step = np.linalg.solve(h, g)
+        except np.linalg.LinAlgError:
+            break
+        th = th - step
+        if np.max(np.abs(step)) < 1e-7:
+            break
+    return tuple(float(min(max(th[i], learner.BOUNDS[i][0]), learner.BOUNDS[i][1])) for i in range(3))
+
+
+def simulate_learner(rows: list[Row], raw: list[float], always_on: bool = False,
+                     half_life_s: float = learner.HALF_LIFE_S, ridge: float = learner.RIDGE,
+                     min_rounds: int = learner.MIN_ROUNDS, evidence_rounds: int = learner.EVIDENCE_ROUNDS,
+                     max_points: int = learner.MAX_POINTS, fallback=None) -> tuple[list[float], dict]:
+    """Replay the v1.5.0 self-learner (learner.py) over `rows` in time order, without lookahead.
+
+    As live: every round is first scored with the correction as it stood before its result was known,
+    then its quoted estimates become training points; the correction is refitted after every 15-minute
+    window and is USED only while it beats the raw model on the latest `evidence_rounds` rounds with 95%
+    confidence (clustered by window). Rows without a two-sided quote keep the raw probability; while the
+    correction is not used, quoted rows get `fallback(row, raw)` (the static market blend) if given.
+    Returns (probabilities the bot would have used, summary)."""
+    import numpy as np
+    by_win: dict[int, list[int]] = {}
+    for k, r in enumerate(rows):
+        by_win.setdefault(r.close_ts, []).append(k)
+    out = list(raw)
+    params, active = learner.PRIOR, False
+    pts: list[tuple] = []                                  # (close_ts, x1, x2, y, weight)
+    ev: list[tuple[int, float]] = []                       # (close_ts, learned - raw) per round
+    on_rows = 0
+    for w in sorted(by_win):
+        tickers: dict[str, list[int]] = {}
+        for k in by_win[w]:
+            tickers.setdefault(rows[k].ticker, []).append(k)
+        for ks in tickers.values():
+            q = [k for k in ks if rows[k].mid is not None]
+            if always_on or active:
+                for k in q:
+                    out[k] = learner.apply(params, raw[k], rows[k].mid)
+                on_rows += len(q)
+            elif fallback:
+                for k in q:
+                    out[k] = fallback(rows[k], raw[k])
+            if not q:
+                continue
+            y = rows[q[0]].y
+            d = sum((learner.apply(params, raw[k], rows[k].mid) - y) ** 2 - (raw[k] - y) ** 2 for k in q) / len(q)
+            ev.append((w, d))
+            for k in q:
+                _, x1, x2 = learner.features(raw[k], rows[k].mid)
+                pts.append((w, x1, x2, y, 1.0 / len(q)))
+        if not pts:
+            continue
+        recent = pts[-max_points:]
+        a = np.array(recent)
+        decay = 0.5 ** ((w - a[:, 0]) / half_life_s)
+        params = _fit_np(a[:, 1], a[:, 2], a[:, 3], a[:, 4] * decay, params, ridge)
+        diff, se = learner._clustered(ev[-evidence_rounds:])
+        active = (len(ev[-evidence_rounds:]) >= min_rounds and diff is not None and se is not None
+                  and diff + 1.96 * se < 0)
+    return out, {"params": params, "active_at_end": active, "rows_adjusted": on_rows}
 
 
 def report(name: str, res: dict, market: dict | None = None) -> str:
@@ -361,6 +447,8 @@ VARIANTS = {
     "normal": Params(tail_df=0.0),                          # current volatility, normal tails
     "noshort": Params(vol_multiplier_short=1.0),          # before 2026-12-14 17:00 (no near-close vol scale)
     "longvol": Params(vol_long_weight=0.3, vol_long_min=240),  # 2026-12-14 13:00 test (not adopted)
+    "noblend": Params(market_blend_model=1.0, market_blend_mid=0.0),   # before 2026-12-14 18:00 (no market blend)
+    "blend": Params(market_blend_model=0.22, market_blend_mid=0.79),   # 2026-12-14 18:00 fit (training split)
 }
 
 
@@ -378,6 +466,8 @@ def main(argv=None) -> None:
     ap.add_argument("--coins", nargs="*")
     ap.add_argument("--variant", default="current", choices=sorted(VARIANTS))
     ap.add_argument("--no-quotes", action="store_true", help="skip Kalshi market prices")
+    ap.add_argument("--learner", action="store_true",
+                    help="also replay the self-learner walk-forward (falls back to the variant's blend)")
     ap.add_argument("--grid", action="store_true", help="tune tail_df / vol_multiplier on the training split")
     a = ap.parse_args(argv)
 
@@ -395,6 +485,18 @@ def main(argv=None) -> None:
                 print(f"train {name}={v:<5}  Brier {b:.5f}  LL {ll:.5f}")
         return
     p = VARIANTS[a.variant]
+    if a.learner:
+        allr = sorted(rows, key=lambda r: (r.close_ts, r.series, -r.tau))
+        raw = [predict(r, bars, p) for r in allr]
+        for always in (False, True):
+            ps, info = simulate_learner(allr, raw, always_on=always,
+                                        fallback=lambda r, x: blended(r, x, p))
+            cut = test[0].close_ts if test else 0
+            ix = [k for k, r in enumerate(allr) if r.close_ts >= cut]
+            tag = "always on" if always else "gated, as live"
+            print(report(f"{a.variant} + self-learner ({tag}), held-out", score([allr[k] for k in ix], [ps[k] for k in ix])))
+            print(f"   learner: {info}")
+        return
     for name, part in (("train", train), ("held-out", test)):
         res = evaluate(part, bars, p)
         quoted = [r for r in part if r.mid is not None]

@@ -120,6 +120,24 @@ def horizon_vol_scale(tau_s: float, short_mult: float = 1.0,
     return short_mult + w * (1.0 - short_mult)
 
 
+def _logit(x: float, lo: float) -> float:
+    x = min(max(x, lo), 1.0 - lo)
+    return math.log(x / (1.0 - x))
+
+
+def market_blend(p: float, yes_bid: float, yes_ask: float, w_model: float = 1.0, w_mid: float = 0.0) -> float:
+    """Blend the model with the market: sigmoid(w_model * logit(p) + w_mid * logit(mid)).
+
+    Used only when the book is two-sided (0 < bid <= ask < 1); otherwise, or with the "off"
+    weights (1, 0), p is returned unchanged. Same form as the self-learner (learner.py).
+    """
+    if (w_model == 1.0 and w_mid == 0.0) or not (0 < yes_bid <= yes_ask < 1):
+        return p
+    z = w_model * _logit(p, 1e-4) + w_mid * _logit((yes_bid + yes_ask) / 2, 0.01)
+    q = 1.0 / (1.0 + math.exp(-z)) if z >= 0 else math.exp(z) / (1.0 + math.exp(z))
+    return min(max(q, 0.001), 0.999)
+
+
 def taker_fee(price: float, count: int, fee_rate: float = 0.07) -> float:
     """Kalshi quadratic taker fee, rounded up to the cent (conservative)."""
     raw = fee_rate * count * price * (1.0 - price)

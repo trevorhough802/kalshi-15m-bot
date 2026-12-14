@@ -183,7 +183,8 @@ class NearCloseVolScale(unittest.TestCase):
         def p_for(short):
             cfg = Config(mode="paper", db_path=os.path.join(tempfile.mkdtemp(), "e.db"),
                          series={"KXBTC15M": "BTC-USD"}, quiet_times_et="", self_learn=False,
-                         learn_basis=False, vol_multiplier_short=short, min_edge=0.99)
+                         learn_basis=False, vol_multiplier_short=short, min_edge=0.99,
+                         market_blend_model=1.0, market_blend_mid=0.0)
             bot = Bot(cfg)
             st = bot.states["KXBTC15M"]
             now = time.time()
@@ -197,3 +198,122 @@ class NearCloseVolScale(unittest.TestCase):
             return st.view["p"]
 
         self.assertGreater(p_for(0.85), p_for(1.0) + 0.01)   # tighter vol near close: more confident
+
+
+class MarketBlend(unittest.TestCase):
+    def test_off_and_one_sided_pass_through(self):
+        from kalshi_bot.model import market_blend
+        self.assertEqual(market_blend(0.8, 0.5, 0.52, 1.0, 0.0), 0.8)        # off
+        self.assertEqual(market_blend(0.8, 0.0, 0.52, 0.22, 0.79), 0.8)      # no bid
+        self.assertEqual(market_blend(0.8, 0.5, 1.0, 0.22, 0.79), 0.8)       # no ask
+
+    def test_matches_learner_form(self):
+        from kalshi_bot import learner
+        from kalshi_bot.model import market_blend
+        for p, bid, ask in ((0.8, 0.5, 0.52), (0.1, 0.2, 0.25), (0.999, 0.9, 0.95)):
+            self.assertAlmostEqual(market_blend(p, bid, ask, 0.22, 0.79),
+                                   learner.apply((0.0, 0.22, 0.79), p, (bid + ask) / 2))
+
+    def test_pulls_towards_market(self):
+        from kalshi_bot.model import market_blend
+        q = market_blend(0.8, 0.5, 0.52, 0.22, 0.79)
+        self.assertTrue(0.51 < q < 0.8)
+        self.assertAlmostEqual(market_blend(0.5, 0.49, 0.51, 0.22, 0.79), 0.5)
+
+    def test_defaults_and_variants(self):
+        c = Config()
+        self.assertEqual((c.market_blend_model, c.market_blend_mid), (0.22, 0.79))
+        p = bt.Params()
+        self.assertEqual((p.market_blend_model, p.market_blend_mid), (0.22, 0.79))
+        self.assertEqual((bt.VARIANTS["noblend"].market_blend_model, bt.VARIANTS["noblend"].market_blend_mid), (1.0, 0.0))
+
+    def test_backtest_blends_only_quoted_rows(self):
+        p = bt.Params()
+        quoted = bt.Row("S", "T", 0, 300, 100.0, 100.0, 150, 1, 0.5)
+        bare = bt.Row("S", "T", 0, 300, 100.0, 100.0, 150, 1, None)
+        self.assertEqual(bt.blended(bare, 0.8, p), 0.8)
+        self.assertLess(bt.blended(quoted, 0.8, p), 0.6)
+
+    def test_learner_fallback(self):
+        import os
+        import tempfile
+        from kalshi_bot.learner import Learner
+        lr = Learner(os.path.join(tempfile.mkdtemp(), "f.db"))
+        self.assertFalse(lr.active)
+        self.assertEqual(lr.adjust(0.8, 0.5, 0.52), 0.8)
+        self.assertEqual(lr.adjust(0.8, 0.5, 0.52, lambda p, b, a: 0.6), 0.6)
+        lr.params, lr.active = (0.0, 1.0, 0.0), True
+        self.assertAlmostEqual(lr.adjust(0.8, 0.5, 0.52, lambda p, b, a: 0.6), 0.8)   # proven learner wins
+
+    def test_bot_uses_blend(self):
+        import asyncio
+        import os
+        import tempfile
+        import time
+        from kalshi_bot.bot import Bot
+        from kalshi_bot.strategy import Quote
+
+        def p_for(mid_w):
+            cfg = Config(mode="paper", db_path=os.path.join(tempfile.mkdtemp(), "b.db"),
+                         series={"KXBTC15M": "BTC-USD"}, quiet_times_et="", self_learn=False,
+                         learn_basis=False, min_edge=0.99,
+                         market_blend_model=1.0 if mid_w == 0 else 0.22, market_blend_mid=mid_w)
+            bot = Bot(cfg)
+            st = bot.states["KXBTC15M"]
+            now = time.time()
+            st.vol.sigma = 1e-4
+            st.spot.set(100.05)
+            st.ticker = "T"
+            st.rest_quote = Quote("T", now - 800, now + 400, 100.0, 0.50, 0.52, 50, 50)
+            st.rest_quote_ts = time.time()
+            asyncio.run(bot.evaluate_once(st, time.time()))
+            bot.ledger.db.close()
+            return st.view["p"]
+
+        self.assertGreater(p_for(0.0), p_for(0.79) + 0.05)   # blended towards the 51c mid
+
+
+try:
+    import numpy  # noqa: F401  (the backtest's learner replay uses numpy; the bot itself doesn't)
+    HAVE_NUMPY = True
+except ImportError:
+    HAVE_NUMPY = False
+
+
+@unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
+class LearnerReplay(unittest.TestCase):
+    def _rows(self, n_win=80):
+        rows, raw = [], []
+        for w in range(n_win):
+            y = w % 2
+            for tau in (600, 300):
+                rows.append(bt.Row("S", f"T{w}", 900 * (w + 1), tau, 100.0, 100.0, 150, y, 0.8 if y else 0.2))
+                raw.append(0.5)
+        return rows, raw
+
+    def test_first_window_is_not_adjusted(self):
+        rows, raw = self._rows()
+        ps, _ = bt.simulate_learner(rows, raw, always_on=True)
+        self.assertEqual(ps[:2], [0.5, 0.5])                 # nothing learned before the first result
+
+    def test_learns_informative_mid_and_switches_on(self):
+        rows, raw = self._rows()
+        ps, info = bt.simulate_learner(rows, raw)
+        self.assertTrue(info["active_at_end"])
+        self.assertGreater(info["params"][2], 0.3)
+        self.assertGreater(ps[-1], 0.6)                      # last round went UP (w=79)
+
+    def test_fallback_used_while_inactive(self):
+        rows, raw = self._rows(3)
+        ps, info = bt.simulate_learner(rows, raw, fallback=lambda r, x: 0.42)
+        self.assertFalse(info["active_at_end"])
+        self.assertEqual(set(ps), {0.42})
+
+    def test_numpy_fit_matches_learner(self):
+        from kalshi_bot import learner
+        import numpy as np
+        pts = [(0.5 * k % 3 - 1, (k * 0.37) % 2 - 1, k % 2, 1.0) for k in range(200)]
+        a = np.array(pts, dtype=float)
+        mine = bt._fit_np(a[:, 0], a[:, 1], a[:, 2], a[:, 3], learner.PRIOR, learner.RIDGE)
+        for x, y in zip(mine, learner.fit(pts)):
+            self.assertAlmostEqual(x, y, places=6)

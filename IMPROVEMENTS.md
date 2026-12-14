@@ -289,3 +289,87 @@ fraction and `min_edge` are unchanged. Set `vol_multiplier_short` to 1.0 to turn
    from −1.5 bps to 0 within the month, and the flat mean lags it.
 3. **Vol scale at 5–10 minutes.** On training, 600 s preferred about 1.05. This would be a mirror image of today's change,
    for example a linear ramp in tau. Try it only together with idea 1, since the market blend may absorb it.
+
+---
+
+## 2026-12-14 18:00: blend the model with the market price (ADOPTED)
+
+This branch builds on the unmerged 17:00 branch (which carries 07:00, 12:00, 13:00 and 14:00). All 116 tests pass.
+The baseline reproduced exactly: held-out Brier 0.10875, LL 0.33275 (30 days, `--variant current` before this change;
+now `--variant noblend`).
+
+**1. Measured first: what the v1.5.0 self-learner does (idea #1 from 17:00).** New in the harness:
+`simulate_learner` (`--learner`) replays `learner.py` walk-forward over all 30 days, without lookahead: each round
+is scored before its result is learned, refit after every 15-minute window, 7-day half-life, ridge 10, and the
+same "proven better with 95% confidence over the last 400 rounds" switch. Its numpy fit matches `learner.fit`
+to 1e-6 (tested). Held-out, before today's change:
+
+| | Brier | LL |
+|---|---|---|
+| raw model | 0.10875 | 0.33275 |
+| learner as live (gated) | 0.10851 | 0.33177 |
+| learner always on | 0.10755 | 0.32805 |
+
+The learner helps, but its safety switch kept it off for about 70% of quoted held-out rows, so live it delivers
+only about a fifth of the available gain. The learned weights (b ≈ 0.35–0.38 on the model, c ≈ 0.69–0.72 on the
+market mid) say the market mid carries most of the information with 5–10 minutes left. Caveat: these three rows
+were printed on held-out while measuring; nothing was tuned on them.
+
+**2. Change.** New `Config.market_blend_model = 0.22`, `market_blend_mid = 0.79` (`model.market_blend`):
+`p = sigmoid(0.22·logit(p_model) + 0.79·logit(mid))`, only when the book is two-sided. It is the bot's
+fallback whenever the self-learner isn't active (`Learner.adjust(..., fallback)`), and is used always if
+`self_learn` is off. Entries, exits (each volatility scenario is blended) and snapshots all use it; `p_raw` is
+still the pure model, so the learner keeps learning on the same input. `(1.0, 0.0)` = off. Backtest variants:
+`--variant noblend` (before) and `--variant blend`.
+
+**Fit (training split only, 27,448 quoted rows).** Logistic regression without an intercept (with one: a = −0.03,
+negligible). The fit is stable: per time bucket b = 0.17–0.27, c = 0.75–0.86; per half of the training period
+(0.27, 0.74) and (0.17, 0.84); per coin c = 0.68–0.96 (XRP leans most on the market).
+
+**Held-out (13,680 evaluations), before → after:**
+
+| | before (no blend) | after (blend 0.22 / 0.79) |
+|---|---|---|
+| Brier | 0.10875 | **0.10715** |
+| Log loss | 0.33275 | **0.32665** |
+| ECE (pooled) | **0.0073** | 0.0086 |
+| 600 s left: Brier / LL / ECE | 0.19940 / 0.58432 / 0.017 | **0.19771 / 0.57866 / 0.013** |
+| 300 s left | 0.13414 / 0.41241 / **0.017** | **0.13255 / 0.40655** / 0.025 |
+| 120 s left | 0.07086 / 0.23099 / **0.011** | **0.06937 / 0.22382** / 0.012 |
+| 60 s left | 0.03061 / 0.10328 / 0.012 | **0.02896 / 0.09755 / 0.009** |
+| BTC Brier / LL | .10796 / .33173 | .10698 / .32775 |
+| ETH | .10250 / .31560 | .10225 / .31282 |
+| SOL | .11206 / .34505 | .10979 / .33672 |
+| XRP | .11250 / .33862 | .10958 / .32930 |
+| market alone, quoted rows (Brier / LL) | 0.12567 / 0.38240 | (model on same rows: 0.12757 / 0.39029 → 0.12569 / 0.38312) |
+
+- Every coin and every time bucket improves on both Brier and LL. It holds in both halves of the held-out period
+  (Brier 0.10732 → 0.10627 and 0.11017 → 0.10803).
+- Bootstrap over 15-minute windows (1,000 resamples): Brier −0.0016 (95% CI −0.0023 … −0.0009) and LL −0.0061
+  (−0.0083 … −0.0040), improved in 100% of resamples.
+- Calibration: the 300 s bucket's ECE rose 0.017 → 0.025, but the bootstrap CI of that change is −0.006 … +0.014
+  (the ECE itself has a bootstrap SD of ~0.005), so it's within noise; 600 s and 60 s got better. The blend
+  inherits the market's own calibration at 300 s (it's within 0.0002 Brier of the market on quoted rows).
+- **As live (self-learner gated, with the blend as its fallback):** held-out 0.10851 / 0.33177 → **0.10734 / 0.32739**.
+- **Cross-check on the user's own paper snapshots** (`bot.db`, read-only; 13,780 rows, 192 rounds, live model with the
+  5-second vol): Brier 0.16606 → 0.16567, LL 0.4927 → 0.4920 overall. Better with < 5 and > 10 minutes left,
+  worse with 5–10 minutes left (0.17301 → 0.17545). Small, correlated sample, but the same direction overall.
+  Note the user's live learner (192 rounds, not yet active) has c = 0.11, much lower than the backtest's 0.7:
+  the live model, with fresh ticks and 5-second vol, may need less of the market than the no-key backtest model.
+
+**What this means for trading (please read).** The bot now trusts the market price much more. Its probability moves
+only about a fifth as far from the market as before, so it will see a 4¢ edge **far less often: expect many fewer
+trades**, and fewer early sells. That's less aggressive, not more; bet sizes, limits, Kelly fraction and `min_edge`
+are unchanged. If you'd rather keep the old behaviour, set `market_blend_model = 1.0` and `market_blend_mid = 0.0`.
+Better-calibrated probabilities don't automatically mean more profit: watch practice mode.
+
+**Next ideas, ranked**
+1. **Make the self-learner start from the blend.** Today the learner's ridge pulls towards "no correction" (raw model)
+   and its switch compares it with the raw model; now the fallback is the blend, so the learner can switch on while
+   being worse than the blend (as-live 0.10734 vs blend alone 0.10715). Set its prior to (0, 0.22, 0.79) and compare
+   against the blend. Needs a reset or migration of `learner_rounds`, since stored scores are against the raw model.
+2. **Check the blend on live-model data as it accumulates.** The 0.79 market weight was fitted on the no-key
+   backtest model; the live learner's c = 0.11 hints the live model may deserve more weight. Refit on `bot.db`
+   snapshots once there are ~1,000 rounds, or let idea 1 do it automatically.
+3. **Horizon-dependent blend** (training only): with a √(τ/900) interaction the learner weights the market a bit more
+   early and the model more late; on held-out it was only 0.10741 → 0.10734 in the walk-forward test, so low priority.

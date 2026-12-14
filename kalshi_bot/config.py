@@ -54,6 +54,12 @@ class Config:
     vol_multiplier_short: float = 0.85
     vol_long_weight: float = 0.0           # blend this share of long-run variance into the EWMA vol; 0 = off
     vol_long_min: int = 240                # long-run variance window, minutes (<= 299: one Coinbase call)
+    # Static blend with the market mid (two-sided book only), fitted on the oldest 70% of 30 days of
+    # public history: p = sigmoid(w_model * logit(p_model) + w_mid * logit(mid)). Held-out Brier
+    # 0.10875 -> 0.10715, log loss 0.33275 -> 0.32665 (IMPROVEMENTS.md, 2026-12-14 18:00). Used
+    # whenever the self-learner is not active (it replaces the raw model as the fallback). (1.0, 0.0) = off.
+    market_blend_model: float = 0.22
+    market_blend_mid: float = 0.79
     fee_rate: float = 0.07                 # Kalshi quadratic taker fee coefficient
 
     # --- entry rules

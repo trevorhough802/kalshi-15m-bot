@@ -17,7 +17,7 @@ from .feeds import CoinbaseWS, KalshiWS, SpotState
 from .guards import jump_z, quiet_reason, realized_sigma
 from .learner import LEDGER_GROUP, Learner
 from .ledger import Ledger, utc_day_start
-from .model import AVG_WINDOW_S, horizon_vol_scale, prob_yes, taker_fee
+from .model import AVG_WINDOW_S, horizon_vol_scale, market_blend, prob_yes, taker_fee
 from .spot import VolEstimator
 from .strategy import Exit, Quote, Signal, evaluate, evaluate_exit
 
@@ -491,7 +491,9 @@ class Bot:
         spot_m = spot / (1 + bias_bps * 1e-4)
         realized_m = realized / (1 + bias_bps * 1e-4) if realized is not None else None
         p_raw = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n, cfg.tail_df)
-        learn = self.learner.adjust if cfg.self_learn else (lambda x, _b, _a: x)
+        def blend(x: float, b: float, a: float) -> float:
+            return market_blend(x, b, a, cfg.market_blend_model, cfg.market_blend_mid)
+        learn = (lambda x, b, a: self.learner.adjust(x, b, a, blend)) if cfg.self_learn else blend
         p = learn(p_raw, q.yes_bid, q.yes_ask)
         data = {**base, "spot": spot, "p": p}
 
