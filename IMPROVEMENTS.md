@@ -75,3 +75,37 @@ in {0, 3, 4, 6, 10} × vol_multiplier in {0.8 … 1.15}). Training-best: df = 10
 3. **Volatility estimator.** Grid the EWMA λ (0.94 now) and lookback (90 min), and add an
    hour-of-day seasonal factor (US open and news hours). Consider a range-based estimator
    (Parkinson, using candle high/low) that uses more of each candle's information.
+
+---
+
+## 2026-12-14 12:00: exploration only, nothing adopted (run cut short by usage limit)
+
+This branch also carries the unmerged 07:00 commit (backtest harness, vol 1.0, t10 tails),
+rebased onto v1.5.0. One conflict in `bot.py`: `tail_df` is now passed through the self-learner path.
+All 92 tests pass. Baseline reproduced exactly: held-out Brier 0.11018, LL 0.33991.
+
+All numbers below come from the **training split only**. The held-out split was not touched.
+
+**Short-horizon momentum / mean reversion: REJECTED.** Shift the spot by k·(last n-minute log
+return), with n ∈ {1,2,5,15} and k ∈ {±0.15, ±0.3}. Every non-zero k made training Brier worse
+(best 0.10590 at k=0, next 0.10615). The driftless assumption holds. Don't retry this without new data.
+
+**Volatility estimator (training Brier / LL; base 0.10590 / 0.32375):**
+- EWMA λ 0.90 to 0.98: flat. The best was λ=0.97 at 0.10581 / 0.32374, which is noise.
+- Hour-of-day seasonality, with the profile taken from training candles: full strength was worse
+  (0.10607). Half strength gave 0.10573 / 0.32346. Two weeks of data make the profile noisy
+  (single spikes at 22–23 UTC).
+- **Blend with long-run variance** `var = w·EWMA + (1-w)·mean(r², last N min)` is the best
+  candidate. It forms a plateau: N=240, w=0.7 gives 0.10572 / 0.32304, ECE 0.0105 → 0.0095.
+  It helps at 600 s (0.19892 → 0.19814) and slightly hurts at 60 s (0.03027 → 0.03051).
+  N ≤ 300 fits inside the 300 candles the live `VolEstimator` already fetches, so it needs
+  no extra API calls.
+
+**Next ideas, ranked**
+1. Implement the blend as `Config.vol_long_weight=0.3`, `vol_long_min=240` (0 = off) in
+   `spot.py` (`VolEstimator` + backtest `sigma_at`). Recheck vol_multiplier on training with it,
+   then score the held-out split once. Consider using the blend only for tau > 120 s, since it
+   hurts at 60 s.
+2. Kalshi-implied volatility as an input (the market still wins at 10 and 5 minutes left). Check
+   how this overlaps with the v1.5.0 self-learner, which already blends in the market mid.
+3. Seasonality fitted on 30+ days with shrinkage (a weekday/US-session factor rather than 24 hourly bins).
