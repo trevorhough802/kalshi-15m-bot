@@ -1,0 +1,59 @@
+# Builds KalshiBot.exe and publishes a GitHub Release whenever the version in
+# kalshi_bot/__init__.py changes on main. Installed apps pick the release up
+# through their auto-updater. To ship an update: bump __version__ and push.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    paths: ["kalshi_bot/**", "launcher.py", "requirements.txt", ".github/workflows/release.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = (Select-String -Path kalshi_bot/__init__.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          gh release view "v$v" *> $null
+          if ($LASTEXITCODE -eq 0) { "exists=true" >> $env:GITHUB_OUTPUT; Write-Host "v$v already released - nothing to do" }
+          else { "exists=false" >> $env:GITHUB_OUTPUT; Write-Host "Building v$v" }
+          exit 0
+
+      - uses: actions/setup-python@v5
+        if: steps.ver.outputs.exists == 'false'
+        with:
+          python-version: "3.12"
+
+      - name: Test and build
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          pip install -r requirements.txt pyinstaller
+          python -m unittest discover -s tests
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          pyinstaller --onefile --windowed --name KalshiBot --noconfirm --clean --add-data "kalshi_bot/web;kalshi_bot/web" launcher.py
+
+      - name: Publish release
+        if: steps.ver.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          gh release create "v$v" dist/KalshiBot.exe --title "Kalshi Bot v$v" --target "${{ github.sha }}" --generate-notes
