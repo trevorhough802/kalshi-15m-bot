@@ -103,8 +103,9 @@ def settled_markets(series: str, start_ts: int, end_ts: int) -> list[dict]:
     return sorted(out, key=lambda m: m["close_ts"])
 
 
-def coinbase_closes(product: str, start_ts: int, end_ts: int) -> dict[int, float]:
-    """{minute start ts: close}. Chunks of 300 minutes aligned to the clock so the cache is reusable."""
+def coinbase_closes(product: str, start_ts: int, end_ts: int, kind: str = "close") -> dict[int, float]:
+    """{minute start ts: close} (kind="avg": (open+high+low+close)/4, a proxy for the minute's
+    average price). Chunks of 300 minutes aligned to the clock so the cache is reusable."""
     chunk = 300 * 60
     closes: dict[int, float] = {}
     now = time.time()
@@ -115,8 +116,8 @@ def coinbase_closes(product: str, start_ts: int, end_ts: int) -> dict[int, float
         rows = _get(f"{CB}/products/{product}/candles",
                     {"granularity": 60, "start": datetime.fromtimestamp(a, timezone.utc).isoformat(),
                      "end": datetime.fromtimestamp(b, timezone.utc).isoformat()}, key)
-        for c in rows:
-            closes[int(c[0])] = float(c[4])
+        for c in rows:   # [time, low, high, open, close, volume]
+            closes[int(c[0])] = float(c[4]) if kind == "close" else sum(map(float, c[1:5])) / 4
         t += chunk
     return closes
 
@@ -148,6 +149,26 @@ class Series1m:
     """Dense 1-minute closes (gaps carried forward). closes[i] is the close of minute t0 + 60*i."""
     t0: int
     closes: list[float]
+    gaps_ts: list[int] = field(default_factory=list)      # settlement times (sorted) ...
+    gaps_cum: list[float] = field(default_factory=lambda: [0.0])  # ... and prefix sums of feed gap bps
+
+    def set_gaps(self, gaps: list[tuple[int, float]]) -> None:
+        """Feed-vs-settlement gaps (close ts, bps) for the learned-basis model, as the bot records them."""
+        gaps = sorted(gaps)
+        self.gaps_ts = [t for t, _ in gaps]
+        self.gaps_cum = [0.0]
+        for _, g in gaps:
+            self.gaps_cum.append(self.gaps_cum[-1] + g)
+
+    def learned_bias(self, ts: int, window: int, prior_n: float, delay: int = 60) -> float:
+        """The bot's learned feed bias at `ts`: shrunk mean of the last `window` gaps known by then
+        (a round's gap counts only `delay` seconds after it closed)."""
+        k = bisect.bisect_right(self.gaps_ts, ts - delay)
+        n = min(k, window)
+        if n == 0:
+            return 0.0
+        mean = (self.gaps_cum[k] - self.gaps_cum[k - n]) / n
+        return n / (n + prior_n) * mean
 
     @classmethod
     def build(cls, raw: dict[int, float]) -> "Series1m":
@@ -203,11 +224,25 @@ def load(days: int, end_ts: int | None = None, coins: list[str] | None = None, w
             continue
         ms = settled_markets(series, start_ts, end_ts)
         print(f"{series}: {len(ms)} settled markets", file=sys.stderr)
-        bars[series] = Series1m.build(coinbase_closes(product, start_ts - 2 * 86400, end_ts))
+        bars[series] = s = Series1m.build(coinbase_closes(product, start_ts - 2 * 86400, end_ts))
+        avgs = Series1m.build(coinbase_closes(product, start_ts - 2 * 86400, end_ts, "avg"))
+        s.set_gaps(feed_gaps(ms, avgs))
         if with_quotes:
             quotes.update(kalshi_quotes(ms))
         markets += ms
     return build_rows(markets, bars, quotes), bars
+
+
+def feed_gaps(markets: list[dict], avgs: Series1m) -> list[tuple[int, float]]:
+    """(close ts, bps) of our feed's final-minute average vs. the official settlement value, the
+    quantity the bot's no-key mode learns (ledger.record_basis). Coinbase OHLC/4 of the final
+    minute stands in for the average of the live ticks."""
+    out = []
+    for m in markets:
+        i = avgs.upto(m["close_ts"])
+        if m["settle"] and 0 <= i < len(avgs.closes):
+            out.append((m["close_ts"], (avgs.closes[i] - m["settle"]) / m["settle"] * 1e4))
+    return out
 
 
 def split(rows: list[Row]) -> tuple[list[Row], list[Row]]:
@@ -227,6 +262,9 @@ class Params:
     tail_df: float = Config.tail_df   # >2: Student-t tails with this many degrees of freedom; 0 = normal
     vol_long_weight: float = Config.vol_long_weight
     vol_long_min: int = Config.vol_long_min
+    learn_basis: bool = Config.learn_basis      # remove the learned Coinbase-vs-index gap (no-key mode)
+    basis_window: int = Config.basis_window
+    basis_prior_n: float = Config.basis_prior_n
     extra: dict = field(default_factory=dict)
 
 
@@ -239,8 +277,12 @@ def sigma_at(s: Series1m, i: int, p: Params) -> float:
 
 
 def predict(r: Row, bars: dict[str, Series1m], p: Params) -> float:
-    sigma = sigma_at(bars[r.series], r.idx, p) * p.vol_multiplier
-    return prob_yes(r.spot, r.strike, float(r.tau), sigma, None, p.basis_bps, tail_df=p.tail_df)
+    s = bars[r.series]
+    sigma = sigma_at(s, r.idx, p) * p.vol_multiplier
+    spot = r.spot
+    if p.learn_basis:
+        spot /= 1 + s.learned_bias(r.close_ts - r.tau, p.basis_window, p.basis_prior_n) * 1e-4
+    return prob_yes(spot, r.strike, float(r.tau), sigma, None, p.basis_bps, tail_df=p.tail_df)
 
 
 # ------------------------------------------------------------------ scoring
@@ -313,6 +355,7 @@ def report(name: str, res: dict, market: dict | None = None) -> str:
 
 VARIANTS = {
     "current": Params(),                                    # follows Config defaults
+    "nobasis": Params(learn_basis=False),                   # harness before 2026-12-14 14:00 (no learned gap)
     "v1.4.2": Params(vol_multiplier=1.15, tail_df=0.0),     # model before the 2026-12-14 change
     "normal": Params(tail_df=0.0),                          # current volatility, normal tails
     "longvol": Params(vol_long_weight=0.3, vol_long_min=240),  # 2026-12-14 13:00 test (not adopted)
@@ -342,7 +385,9 @@ def main(argv=None) -> None:
     if a.grid:
         base = VARIANTS[a.variant]
         for name, vals in (("tail_df", (0.0, 3.0, 4.0, 5.0, 6.0, 8.0, 12.0)),
-                           ("vol_multiplier", (0.9, 1.0, 1.05, 1.1, 1.15, 1.2, 1.3))):
+                           ("vol_multiplier", (0.9, 1.0, 1.05, 1.1, 1.15, 1.2, 1.3)),
+                           ("basis_window", (10, 25, 50, 100, 200, 400, 800)),
+                           ("basis_prior_n", (0.0, 5.0, 10.0, 25.0, 50.0))):
             for v, b, ll in grid(train, bars, base, name, vals):
                 print(f"train {name}={v:<5}  Brier {b:.5f}  LL {ll:.5f}")
         return

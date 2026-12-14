@@ -87,7 +87,7 @@ class Bot:
         self.ledger_mode = "demo" if cfg.mode == "live" and cfg.env == "demo" else cfg.mode
         self.order_rtt_ms: float | None = None
         for st in self.states.values():
-            st.basis = self.ledger.basis_stats(st.series)
+            st.basis = self.ledger.basis_stats(st.series, self.cfg.basis_window)
         self.learner = Learner(cfg.db_path, LEDGER_GROUP.get(self.ledger_mode, "pooled"))
         self._learn_wake: asyncio.Event | None = None
 
@@ -389,7 +389,7 @@ class Bot:
             if avg is None or settle_value <= 0:
                 continue
             bps = self.ledger.record_basis(clock.now(), st.series, ticker, avg, settle_value)
-            st.basis = self.ledger.basis_stats(st.series)
+            st.basis = self.ledger.basis_stats(st.series, self.cfg.basis_window)
             mean, sd, n = st.basis
             log.info("%s feed gap %+.2f bps (learned: %+.2f +/- %.2f bps over %d rounds)",
                      ticker, bps, mean, sd, n)

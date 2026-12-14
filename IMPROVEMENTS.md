@@ -5,7 +5,7 @@ next ideas. Metrics come from `tools/backtest.py` (public Kalshi + Coinbase data
 split: tune on the oldest 70% of markets, report on the newest 30%). Lower is better for Brier,
 log loss (LL) and ECE (expected calibration error).
 
-Reproduce: `C:\venvs\kalshi\Scripts\python -m tools.backtest --days 14 --variant current`
+Reproduce: `C:\venvs\kalshi\Scripts\python -m tools.backtest --days 30 --variant current` (since 14:00; earlier entries used `--days 14`)
 (and `--variant v1.4.2` for the model before this change).
 
 ---
@@ -162,3 +162,70 @@ that 2 weeks of history isn't enough to pin down the scale, so test it on more d
 3. **Horizon-dependent vol scale.** The blend helped at 300 s and hurt at 60 s. A single
    per-horizon factor (one for tau > 120 s, one for tau ≤ 120 s), fitted on training, is a
    2-parameter way to get at the same effect.
+
+---
+
+## 2026-12-14 14:00: 30-day refit check + learned feed gap in the backtest (no change to the bot's defaults)
+
+This branch builds on the unmerged 13:00 branch (which carries 07:00 and 12:00). All 101 tests pass.
+From now on, use **30 days** (`--days 30`, to 2026-12-14 00:00 UTC): 2,849 markets per coin,
+45,584 evaluations (31,904 train / 13,680 held-out).
+
+**1. Refit of vol_multiplier and tail_df on 30 days (idea #1 from 13:00): confirmed, nothing to change.**
+On training, vm 1.0 is the best (0.9: 0.10641; 1.0: 0.10630; 1.05: 0.10639), and tail_df 8–12 is flat
+around the current 10. The 13:00 hint that vm 0.95 might be better was 2-week noise.
+
+**2. Finding: the backtest left out a correction the bot already makes.** The 30-day calibration table
+leaned UP: in most bins, rounds went UP 1–4 points more often than predicted. Cause: Coinbase trades
+about 1.2–1.5 bps *below* the CF settlement index for ETH, SOL and XRP (BTC −0.3 bps). That gap
+shrank to about 0 over the last 3 days. In no-key mode the live bot already learns this gap
+(`feed_adjustment`: the mean of the last 100 settlements, shrunk with `basis_prior_n = 10`), but the
+harness didn't. So the harness was scoring a model the bot doesn't actually run.
+
+**Change.** The harness now simulates the learned gap without lookahead. A round's gap counts only
+60 s after it closes. The final-minute Coinbase (O+H+L+C)/4 stands in for the bot's tick average.
+New variant `--variant nobasis` = the old harness. The window is now a setting, `Config.basis_window = 100`
+(it was hard-coded in `ledger.basis_stats`). The value is unchanged.
+
+**Tuning (training only).** basis_window ∈ {10 … 800}: 25–100 is a flat plateau (0.10517–0.10520).
+800 is worse (0.10537). basis_prior_n ∈ {0 … 50}: 10–25 is best. **The bot's current values sit on the
+plateau, so nothing changes.**
+
+**Effect of the learned gap (old harness → new harness; same model otherwise):**
+
+| | train | held-out |
+|---|---|---|
+| Brier | 0.10630 → **0.10520** | 0.10913 → **0.10900** |
+| Log loss | 0.32598 → **0.32278** | 0.33444 → **0.33381** |
+| ECE | 0.0148 → **0.0093** | 0.0106 → **0.0055** |
+| 600 s left: Brier / LL / ECE | | 0.19924 / 0.58401 / 0.020 → 0.19940 / 0.58432 / 0.017 |
+| 300 s left | | 0.13398 / 0.41239 / 0.019 → 0.13414 / 0.41241 / 0.017 |
+| 120 s left | | 0.07142 / 0.23284 / 0.015 → 0.07118 / 0.23179 / 0.018 |
+| 60 s left | | 0.03187 / 0.10850 / 0.019 → 0.03128 / 0.10671 / 0.020 |
+| BTC / ETH / SOL / XRP Brier | | .10806/.10282/.11317/.11245 → .10834/.10278/.11214/.11273 |
+
+- A large gain on training. On held-out, the gain is small and mixed: overall Brier and log loss
+  improve and calibration error halves, but BTC, XRP and the 5–10-minute buckets get slightly worse.
+  This is because the gap faded to about 0 during the held-out period, and a 100-round mean lags that.
+- It's consistent with the live `basis` table, though that holds only 13 rounds (mean +0.4 bps, sd ≈ 2.5).
+- **Verdict.** This changes the harness, not the bot: it now matches live no-key mode (`learn_basis`
+  stays on, as it already was). New baseline for future runs: **held-out Brier 0.10900, LL 0.33381,
+  ECE 0.0055** (30 days, `--variant current`).
+
+**Training-only side results (not adopted; for the queue):**
+- **Volatility scale by horizon.** With 600 s left the best vm is 1.05. At 300 s it's 0.95, and at 120 s and 60 s
+  it's ≤ 0.85 (60 s: Brier 0.03503 at 1.0 → 0.03465 at 0.85; ECE 0.0136 → 0.0075). The model is
+  over-dispersed near the close, and live it's worse, because the bot also maxes with the 5-second vol.
+- **basis_bps.** A smaller noise term helps only at 60 s and 120 s (2.0 → 0: overall training Brier 0.10520 → 0.10507).
+  Live, this matters only for the first ~10 rounds, because after that the learned SD replaces it.
+
+**Next ideas, ranked**
+1. **A separate volatility scale near the close**: `vol_multiplier_short` for tau ≤ 120 s, fitted on
+   training (likely 0.85–0.9). It's one extra parameter with a clear, consistent training signal. Check it on the
+   user's `bot.db` snapshots too (13.8k rows with the live sigma, including the 5-second vol, recorded),
+   since the public backtest can't see the 5-second part. Adopt only if held-out and snapshots agree.
+2. **A faster-adapting gap**: an exponentially weighted mean (half-life ~50 rounds) instead of a 100-round
+   flat mean, since the gap drifts (−1.5 → 0 bps within a month). Tune on training only.
+3. **Market blend at 5–10 minutes left.** The market still wins there (held-out 600 s: 0.19759 vs 0.19940).
+   The v1.5.0 self-learner already blends the mid live, so first measure the learner's `a, b, c` in the
+   harness (a walk-forward refit) rather than adding a second blend.

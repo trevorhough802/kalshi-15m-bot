@@ -92,6 +92,7 @@ class Config:
     # --- price-feed gap learning (no-key mode): Coinbase vs. the settlement index
     learn_basis: bool = True
     basis_prior_n: float = 10.0            # settlements before the learned gap gets half the weight
+    basis_window: int = 100                # learn the gap from this many latest settlements per coin
 
     # --- volatility: live realized vol, jump pauses and scheduled-news pauses
     live_vol_window_s: float = 300.0

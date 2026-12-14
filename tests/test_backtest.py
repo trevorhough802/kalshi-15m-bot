@@ -114,3 +114,35 @@ class LongRunVolBlend(unittest.TestCase):
         p0, p1 = bt.Params(), bt.Params(vol_long_weight=0.3, vol_long_min=240)
         self.assertAlmostEqual(bt.sigma_at(s, 290, p0), blended_sigma(self.closes, floor=0.2 / math.sqrt(bt.SEC_PER_YEAR)))
         self.assertLess(bt.sigma_at(s, 290, p1), bt.sigma_at(s, 290, p0))
+
+
+class LearnedBasis(unittest.TestCase):
+    def test_learned_bias_no_lookahead_and_shrinkage(self):
+        s = bt.Series1m.build({0: 1.0, 60: 1.0})
+        s.set_gaps([(1800, 4.0), (900, 2.0)])                 # unsorted in, sorted inside
+        self.assertEqual(s.learned_bias(900, 100, 0.0), 0.0)  # result not known until 60 s after close
+        self.assertAlmostEqual(s.learned_bias(960, 100, 0.0), 2.0)
+        self.assertAlmostEqual(s.learned_bias(1860, 100, 0.0), 3.0)
+        self.assertAlmostEqual(s.learned_bias(1860, 1, 0.0), 4.0)    # window keeps only the latest
+        self.assertAlmostEqual(s.learned_bias(1860, 100, 2.0), 1.5)  # n/(n+prior) = 1/2
+
+    def test_feed_gaps_sign_matches_ledger(self):
+        avgs = bt.Series1m.build({0: 100.0, 60: 100.01})
+        m = {"close_ts": 120, "settle": 100.0}
+        (ts, bps), = bt.feed_gaps([m], avgs)
+        self.assertEqual(ts, 120)
+        self.assertAlmostEqual(bps, 1.0)                       # feed above settlement = positive, like record_basis
+        self.assertEqual(bt.feed_gaps([dict(m, settle=None)], avgs), [])
+
+    def test_predict_removes_bias(self):
+        s = bt.Series1m.build({k * 60: 100.0 for k in range(200)})
+        s.set_gaps([(60, 10.0)])
+        r = bt.Row("S", "T", 12000, 60, 100.0, 100.0, 150, 1, None)
+        on = bt.predict(r, {"S": s}, bt.Params(basis_prior_n=0.0))
+        off = bt.predict(r, {"S": s}, bt.Params(learn_basis=False))
+        self.assertAlmostEqual(off, 0.5, places=6)
+        self.assertLess(on, 0.5)                               # feed reads high -> true price lower
+
+    def test_config_window_default(self):
+        self.assertEqual(Config().basis_window, 100)
+        self.assertEqual(bt.Params().basis_window, Config().basis_window)
