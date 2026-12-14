@@ -37,7 +37,7 @@ class Config:
     heartbeat_s: float = 1.0               # re-evaluate at least this often (time decay)
     rest_quote_interval_s: float = 1.0     # no-key mode: Kalshi REST quote polling
     market_refresh_s: float = 30.0         # key mode: REST cross-check of market metadata
-    snapshot_every_s: float = 30.0         # model-vs-market calibration samples
+    snapshot_every_s: float = 10.0         # model-vs-market calibration samples
     max_spot_age_s: float = 5.0
     max_quote_age_s: float = 3.0           # no-key mode: REST quote freshness
     status_log_interval_s: float = 2.0     # verbose status lines per series

@@ -80,6 +80,7 @@ class Bot:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop: asyncio.Event | None = None
         # trades on Kalshi's demo exchange are kept apart from real-money ones
+        self._settle_next: dict[str, tuple[float, int]] = {}
         self.ledger_mode = "demo" if cfg.mode == "live" and cfg.env == "demo" else cfg.mode
         self.order_rtt_ms: float | None = None
         for st in self.states.values():
@@ -319,8 +320,14 @@ class Bot:
     # -------------------------------------------------------------- settle
     async def settle_loop(self) -> None:
         while True:
-            await asyncio.sleep(20)
-            for ticker in self.ledger.unsettled_tickers(clock.now()):
+            await asyncio.sleep(5)       # results usually post within a minute of the close
+            now = clock.now()
+            for ticker in self.ledger.unsettled_tickers(now, grace_s=5):
+                due, tries = self._settle_next.get(ticker, (0.0, 0))
+                if now < due:
+                    continue
+                # back off: 5s, 10s, 15s ... up to 2 min, so stuck rounds are not polled endlessly
+                self._settle_next[ticker] = (now + min(120.0, 5.0 * (tries + 1)), tries + 1)
                 try:
                     m = await asyncio.to_thread(self.kalshi.market, ticker)
                 except (KalshiError, requests.RequestException) as e:
@@ -328,6 +335,7 @@ class Bot:
                     continue
                 result = (m.get("result") or "").lower()
                 if result in ("yes", "no"):
+                    self._settle_next.pop(ticker, None)
                     for t in self.ledger.settle(ticker, result):
                         won = (result == "yes") == bool(t["buy_yes"])
                         log.warning("SETTLED %s -> %s : %s %d contracts",
@@ -450,19 +458,22 @@ class Bot:
         p = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n)
         data = {**base, "spot": spot, "p": p}
 
-        if now - st.last_snapshot.get(q.ticker, 0) >= cfg.snapshot_every_s:
-            st.last_snapshot[q.ticker] = now
-            self.ledger.record_snapshot(
-                ts=now, mode=self.ledger_mode, series=st.series, ticker=q.ticker, close_ts=q.close_ts, tau=tau,
-                spot=spot, strike=q.strike, sigma=sigma, p_model=p,
-                yes_bid=q.yes_bid, yes_ask=q.yes_ask)
-
         fmt = (lambda x: f"{x:,.2f}") if spot >= 100 else (lambda x: f"{x:.4f}")
         head = (f"{q.ticker} tau={tau:4.0f}s spot={fmt(spot)} strike={fmt(q.strike)} "
                 f"p={p:.3f} mkt={q.yes_bid:.2f}/{q.yes_ask:.2f}")
         if now - st.spot.ts > cfg.max_spot_age_s:
             return self.status(st, head + " | stale spot",
                                "Live price feed is delayed - not betting until it catches up.", data=data)
+
+        # accuracy sample: only with a fresh price feed and a two-sided market, so the bot and
+        # the market are compared on the same information at the same moment
+        if (now - st.last_snapshot.get(q.ticker, 0) >= cfg.snapshot_every_s
+                and 0 < q.yes_bid <= q.yes_ask < 1):
+            st.last_snapshot[q.ticker] = now
+            self.ledger.record_snapshot(
+                ts=now, mode=self.ledger_mode, series=st.series, ticker=q.ticker, close_ts=q.close_ts, tau=tau,
+                spot=spot, strike=q.strike, sigma=sigma, p_model=p,
+                yes_bid=q.yes_bid, yes_ask=q.yes_ask)
 
         # ---- early exit: sell a held position when the bid beats the model's value of holding
         held_n, held_dir, _ = self.ledger.holding(q.ticker, self.ledger_mode)

@@ -255,7 +255,27 @@ td.r,th.r{text-align:right}
 .bigring .bg{stroke:var(--sunken)} .bigring .fg{stroke:var(--accent);stroke-linecap:round;transition:stroke-dashoffset .8s var(--ease)}
 .bigring div{position:absolute;inset:0;display:grid;place-items:center;text-align:center;font-size:12px;color:var(--text-2);line-height:1.2}
 .bigring div b{display:block;font-size:20px;color:var(--text);font-weight:700}
-.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-bottom:16px}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:16px}
+.acc-grid{display:grid;grid-template-columns:1fr;gap:16px;margin-bottom:16px}
+.acc-grid .panel>div:last-child{overflow-x:auto}
+@media (min-width:1500px){.acc-grid{grid-template-columns:1fr 1fr}}
+.acc-grid .panel table td,.acc-grid .panel table th{padding:9px 14px;white-space:nowrap}
+.chart-wrap{position:relative;padding:8px 18px 14px}
+.chart-wrap svg{display:block;width:100%;height:200px;overflow:visible}
+.chart-wrap .grid{stroke:var(--sep);stroke-width:1}
+.chart-wrap .ref{stroke:var(--text-2);stroke-width:1.5;stroke-dasharray:6 4}
+.chart-wrap .ln{fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.chart-wrap .band{fill:var(--accent-tint)}
+.chart-wrap .ax{fill:var(--text-3);font-size:11px}
+.chart-wrap .cross{stroke:var(--text-3);stroke-width:1}
+.chart-wrap .dot{fill:var(--accent);stroke:var(--surface);stroke-width:2}
+.tip{position:absolute;pointer-events:none;background:var(--surface);box-shadow:var(--shadow);border:1px solid var(--sep);border-radius:10px;
+  padding:8px 11px;font-size:12.5px;color:var(--text-2);white-space:nowrap;transform:translate(-50%,-110%)}
+.tip b{display:block;color:var(--text);font-size:14px}
+.verdict-chip{font-size:12px;font-weight:600;padding:2px 9px;border-radius:980px;white-space:nowrap}
+.verdict-chip.good{background:var(--green-tint);color:var(--green)} .verdict-chip.bad{background:var(--red-tint);color:var(--red)}
+.verdict-chip.wait{background:var(--sunken);color:var(--text-2)}
+.acc-meta{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12.5px;color:var(--text-2);margin:-6px 2px 14px}
 .metric{background:var(--surface);border-radius:var(--r);box-shadow:var(--shadow);padding:18px 20px}
 .metric .lbl{font-size:12.5px;color:var(--text-2);font-weight:500}
 .metric .val{font-family:var(--font-display);font-size:24px;font-weight:650;margin-top:4px;letter-spacing:-.02em}
@@ -436,17 +456,28 @@ td.r,th.r{text-align:right}
           <div class="v-ic collect" id="vIc"></div>
           <div><h2 id="vTitle">Collecting data</h2><p id="vText"></p></div>
           <div class="bigring"><svg viewBox="0 0 96 96"><circle class="bg" cx="48" cy="48" r="42"/><circle class="fg" id="vRing" cx="48" cy="48" r="42" stroke-dasharray="263.9" stroke-dashoffset="263.9"/></svg>
-            <div><span><b id="vPct">0%</b>of data</span></div></div>
+            <div><span><b id="vPct">0%</b><i id="vPctL" style="font-style:normal">of data</i></span></div></div>
         </div>
+        <div class="acc-meta" id="accMeta"></div>
         <div class="metrics">
-          <div class="metric"><div class="lbl">Bot accuracy score <span class="help" data-tip="Brier score of the bot's estimates against what actually happened. Lower is better. 0.25 is a coin flip.">?</span></div>
+          <div class="metric"><div class="lbl">Bot's edge <span class="help" data-tip="How much more accurate the bot's estimates are than the market's prices, with the likely range (95% confidence). Positive means the bot is better. If the range crosses zero, it can't be told apart from luck yet.">?</span></div>
+            <div class="val num" id="mEdge">-</div><div class="foot" id="mEdgeF">&nbsp;</div></div>
+          <div class="metric"><div class="lbl">Bot accuracy score <span class="help" data-tip="Brier score of the bot's estimates against what actually happened, averaged per round. Lower is better. 0.25 is a coin flip.">?</span></div>
             <div class="val num" id="mModel">-</div><div class="bar"><i id="mModelBar" style="background:var(--accent);width:0"></i></div><div class="foot">lower is better</div></div>
-          <div class="metric"><div class="lbl">Market accuracy score <span class="help" data-tip="Brier score of the market's own prices. The bot needs to beat this to have a real edge.">?</span></div>
+          <div class="metric"><div class="lbl">Market accuracy score <span class="help" data-tip="Brier score of the market's own prices (midpoint of bid and ask) at the same moments. The bot needs to beat this to have a real edge.">?</span></div>
             <div class="val num" id="mMarket">-</div><div class="bar"><i id="mMarketBar" style="background:var(--gray-fill);width:0"></i></div><div class="foot">lower is better</div></div>
-          <div class="metric"><div class="lbl">Expected vs. actual profit <span class="help" data-tip="What the bot's own estimates predicted on finished bets, versus what really happened. Over many bets these should be close; a big gap means the estimates are off.">?</span></div>
+          <div class="metric"><div class="lbl">Expected vs. actual profit <span class="help" data-tip="What the bot's own estimates predicted on finished bets in this mode, versus what really happened. Over many bets these should be close; a big gap means the estimates are off.">?</span></div>
             <div class="val num" id="mExp">-</div><div class="foot" id="mExpF">&nbsp;</div></div>
         </div>
-        <p class="note">How this works: every 30 seconds the bot records its estimate and the market's price for each round. When the round ends, both are scored against the real result. If the bot is consistently more accurate than the market, it has a genuine edge. A few lucky wins mean very little; this score means a lot more.</p>
+        <div class="panel" style="margin-bottom:16px">
+          <div class="panel-h"><div><div class="t">Edge over time</div><div class="s">The bot's edge as rounds are added (running average). Above the line, the bot is more accurate than the market.</div></div></div>
+          <div class="chart-wrap" id="accChart"></div>
+        </div>
+        <div class="acc-grid">
+          <div class="panel"><div class="panel-h"><div><div class="t">By time left in the round</div><div class="s">Where in the round the bot's estimates beat the market.</div></div></div><div id="accTime"></div></div>
+          <div class="panel"><div class="panel-h"><div><div class="t">By coin</div><div class="s">Edge on each coin's rounds.</div></div></div><div id="accCoin"></div></div>
+        </div>
+        <p class="note">How this works: every 10 seconds the bot records its estimate and the market's price for each round (only while its price feed is live). About a minute after a round ends, Kalshi posts the result and both are scored, even if the bot is stopped. Every estimate in one round shares the same outcome, so the evidence is counted in rounds, and the verdict only appears when the difference is too large to be luck (95% confidence).</p>
       </section>
 
       <!-- SETTINGS -->
@@ -583,6 +614,7 @@ function go(page){
   $$(".page").forEach(p => p.classList.toggle("active", p.id === "page-" + page));
   $("#pageTitle").textContent = PAGES[page][0]; $("#pageSub").textContent = PAGES[page][1];
   if (page === "bets") loadBets(true);
+  if (page === "performance") { renderVerdict.key = ""; if (S) requestAnimationFrame(() => renderVerdict(S.verdict, S.summary)); }
   requestAnimationFrame(segAll);
 }
 $$("#nav button").forEach(b => b.onclick = () => go(b.dataset.page));
@@ -960,23 +992,55 @@ async function loadBets(force){
 }
 
 /* ---------------- performance ---------------- */
+window.addEventListener("resize", () => { renderVerdict.key = ""; });
+const accTxt = x => (x >= 0 ? "+" : "−") + Math.abs(x).toFixed(1) + "%";
+function edgeOf(d, v){                       // bot advantage in % of the market's score (+ = bot better)
+  if (!v.market || d.diff == null) return null;
+  return {e: -d.diff / v.market * 100, ci: d.se == null ? null : 1.96 * d.se / v.market * 100};
+}
+function judge(d, v, minRounds){
+  const g = edgeOf(d, v);
+  if (!g || g.ci == null || d.rounds < minRounds) return ["wait", "Too few rounds"];
+  if (g.e - g.ci > 0) return ["good", "Bot ahead"];
+  if (g.e + g.ci < 0) return ["bad", "Market ahead"];
+  return ["wait", "Too close to call"];
+}
 function renderVerdict(v, sm){
-  const frac = Math.min(1, v.n / v.target);
-  $("#vRing").style.strokeDashoffset = 263.9 * (1 - frac);
-  $("#vPct").textContent = Math.round(frac*100) + "%";
+  const R = v.rounds || 0, frac = Math.min(1, R / v.target);
+  const g = edgeOf(v, v), [kind0] = judge(v, v, v.min);
   let kind, title, text;
-  if (v.n < v.target) {
+  if (R < v.min || !g || g.ci == null) {
     kind = "collect"; title = "Still collecting data";
-    text = `The bot has scored ${v.n} of the ${v.target} estimates it needs before anyone can tell whether it really beats the market. Leave it running in Practice, ideally for a few days.`;
-  } else if (v.model < v.market - 0.002) {
+    text = `${R} of the ${v.min} finished rounds needed for a first verdict (about ${v.target} for a firm one). Each round takes 15 minutes, and all four coins count, so ${v.min} rounds is roughly 2 hours of running.`;
+    if (g && R >= 5) text += ` So far the ${g.e >= 0 ? "bot" : "market"} is slightly ahead, but that could easily be luck.`;
+  } else if (kind0 === "good") {
     kind = "good"; title = "The bot is beating the market";
-    text = "Its estimates have been more accurate than the market's prices. That's the sign of a real edge. Keep checking, because edges can fade. If you try real money, start with Cautious limits.";
+    text = `Over ${R} rounds its estimates were ${g.e.toFixed(1)}% more accurate than the market's prices, and the whole likely range (${accTxt(g.e - g.ci)} to ${accTxt(g.e + g.ci)}) is above zero. That's the sign of a real edge. Keep checking, because edges can fade. If you try real money, start with Cautious limits.`;
+  } else if (kind0 === "bad") {
+    kind = "bad"; title = "The market is more accurate";
+    text = `Over ${R} rounds the market's prices beat the bot's estimates by ${(-g.e).toFixed(1)}%, more than luck explains. Any profit so far is probably luck. Don't use real money with these settings.`;
+  } else if (R >= v.target) {
+    kind = "bad"; title = "No clear edge";
+    text = `After ${R} rounds the bot and the market are about equally accurate (${accTxt(g.e)}, likely range ${accTxt(g.e - g.ci)} to ${accTxt(g.e + g.ci)}). Without a clear edge, fees make real-money betting a losing game.`;
   } else {
-    kind = "bad"; title = "No edge right now";
-    text = "The market has been as accurate as the bot, or better. Any profit so far is probably luck. Don't use real money with these settings.";
+    kind = "collect"; title = g.e > 0 ? "Promising, not proven yet" : "No edge yet";
+    text = `After ${R} rounds the ${g.e >= 0 ? "bot is ahead" : "market is ahead"} by ${Math.abs(g.e).toFixed(1)}%, but the likely range (${accTxt(g.e - g.ci)} to ${accTxt(g.e + g.ci)}) still includes zero. Keep it running in Practice.`;
   }
+  $("#vRing").style.strokeDashoffset = 263.9 * (1 - (kind === "collect" ? frac : 1));
+  $("#vPct").textContent = kind === "collect" ? Math.round(frac*100) + "%" : R;
+  $("#vPctL").textContent = kind === "collect" ? "of data" : "rounds";
   $("#vIc").className = "v-ic " + kind; $("#vIc").innerHTML = {collect:ICON.chart, good:ICON.trophy, bad:ICON.warn}[kind];
   $("#vTitle").textContent = title; $("#vText").textContent = text;
+
+  const scored = v.pooled ? "Practice and Real Money rounds (same model, same markets)" : `${MODE_NAME[mode]} rounds only`;
+  const ago = v.last_close ? Math.max(0, Math.round((S.now - v.last_close) / 60)) : null;
+  const nextEnd = Math.ceil(S.now / 900) * 900, mins = Math.max(0, Math.round((nextEnd + 60 - S.now) / 60));
+  $("#accMeta").innerHTML = `<span>Scoring ${esc(scored)}</span><span>${R} rounds · ${v.n.toLocaleString()} estimates</span>` +
+    (ago != null ? `<span>Last round scored ${ago < 1 ? "just now" : ago < 90 ? ago + " min ago" : ago < 2880 ? Math.round(ago / 60) + " h ago" : Math.round(ago / 1440) + " days ago"}</span>` : "") +
+    `<span>Next update in about ${mins} min</span>`;
+
+  $("#mEdge").innerHTML = g ? `<span class="${cls(g.e)}">${accTxt(g.e)}</span>` : "–";
+  $("#mEdgeF").textContent = g && g.ci != null ? `likely ${accTxt(g.e - g.ci)} to ${accTxt(g.e + g.ci)}` : "needs 2+ rounds";
   const sc = x => x == null ? "–" : x.toFixed(4);
   $("#mModel").textContent = sc(v.model); $("#mMarket").textContent = sc(v.market);
   $("#mModelBar").style.width = v.model == null ? 0 : Math.min(100, v.model / .3 * 100) + "%";
@@ -985,6 +1049,54 @@ function renderVerdict(v, sm){
     $("#mExp").innerHTML = `<span class="${cls(sm.expected)}">${fmtMoney(sm.expected, true)}</span> <span style="color:var(--text-3);font-weight:400">vs</span> <span class="${cls(sm.pnl)}">${fmtMoney(sm.pnl, true)}</span>`;
     $("#mExpF").textContent = `on ${sm.settled} finished ${MODE_NAME[mode]} bets`;
   } else { $("#mExp").textContent = "–"; $("#mExpF").textContent = "no finished bets yet"; }
+
+  const key = [mode, R, v.n].join("|");
+  if (key === renderVerdict.key) return;          // the rest only changes when a round is scored
+  renderVerdict.key = key;
+  renderAccChart(v);
+  const table = (rows, name) => rows.length ? `<table><thead><tr><th>${name}</th><th class="r">Rounds</th><th class="r">Bot</th><th class="r">Market</th><th class="r">Edge</th><th></th></tr></thead><tbody>` +
+    rows.map(r => { const e = edgeOf(r, v), [k, lbl] = judge(r, v, 10);
+      return `<tr><td>${r.label}</td><td class="r num">${r.rounds}</td><td class="r num">${sc(r.model)}</td><td class="r num">${sc(r.market)}</td>
+        <td class="r num">${e ? `<span class="${cls(e.e)}">${accTxt(e.e)}</span>${e.ci != null ? ` <span style="color:var(--text-3)">±${e.ci.toFixed(1)}</span>` : ""}` : "–"}</td>
+        <td><span class="verdict-chip ${k}">${lbl}</span></td></tr>`; }).join("") + "</tbody></table>"
+    : `<div class="empty" style="padding:26px"><b>No scored rounds yet</b></div>`;
+  $("#accTime").innerHTML = table(v.by_time.filter(r => r.rounds), "Time left");
+  $("#accCoin").innerHTML = table(v.by_coin.map(r => ({...r, label: `<span class="mini-coin" style="background:${COIN[r.series]?.bg || "#888"}">${COIN[r.series]?.g || "?"}</span>${SYM[r.series] || esc(r.series)}`})), "Coin");
+}
+function renderAccChart(v){
+  const box = $("#accChart"), t = v.trend || [];
+  if (t.length < 2 || !v.market) {
+    box.innerHTML = `<div class="empty" style="padding:30px 0"><b>The chart appears after 2 scored rounds</b></div>`; return;
+  }
+  if (!box.clientWidth) { renderVerdict.key = ""; return; }      // page hidden: draw when it's shown
+  const W = box.clientWidth - 36, H = 200, L = 44, Rp = 56, T = 10, B = 24;
+  const ys = t.map(d => -d / v.market * 100);
+  let lo = Math.min(0, ...ys), hi = Math.max(0, ...ys);
+  const raw = Math.max(1, hi - lo) / 4, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(x => x >= raw);       // round tick spacing
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step; if (hi - lo < 2 * step) hi += step;
+  const X = i => L + (W - L - Rp) * (t.length === 1 ? 0 : i / (t.length - 1)), Y = y => T + (H - T - B) * (1 - (y - lo) / (hi - lo));
+  const ticks = []; for (let y = lo; y <= hi + step / 2; y += step) ticks.push(y);
+  const roundsAt = i => Math.round((i + 1) * v.rounds / t.length);
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Bot's edge over the market as a running average across scored rounds">
+    ${ticks.map(y => `<line class="grid" x1="${L}" x2="${W - Rp}" y1="${Y(y)}" y2="${Y(y)}"/><text class="ax" x="${L - 8}" y="${Y(y) + 4}" text-anchor="end">${(Math.abs(y) < 1e-9 ? 0 : y).toFixed(step < 1 ? 1 : 0)}%</text>`).join("")}
+    <line class="ref" x1="${L}" x2="${W - Rp}" y1="${Y(0)}" y2="${Y(0)}"/><text class="ax" x="${W - Rp + 6}" y="${Y(0) + 4}">Even</text>
+    <polyline class="ln" points="${ys.map((y, i) => `${X(i)},${Y(y)}`).join(" ")}"/>
+    <circle class="dot" r="4" cx="${X(t.length - 1)}" cy="${Y(ys[ys.length - 1])}"/>
+    <text class="ax" x="${X(t.length - 1) + 8}" y="${Y(ys[ys.length - 1]) - 8}" style="fill:var(--text);font-weight:600">${accTxt(ys[ys.length - 1])}</text>
+    <text class="ax" x="${L}" y="${H - 4}">Round 1</text><text class="ax" x="${W - Rp}" y="${H - 4}" text-anchor="end">Round ${v.rounds}</text>
+    <line class="cross" id="accCross" y1="${T}" y2="${H - B}" visibility="hidden"/><circle class="dot" id="accDot" r="4" visibility="hidden"/>
+    <rect id="accHit" x="${L}" y="0" width="${W - L - Rp}" height="${H}" fill="transparent"/></svg><div class="tip" id="accTip" hidden></div>`;
+  const hit = $("#accHit"), tip = $("#accTip"), cross = $("#accCross"), dot = $("#accDot"), svg = box.querySelector("svg");
+  hit.onpointermove = e => {
+    const r = svg.getBoundingClientRect(), x = (e.clientX - r.left) * W / r.width;
+    const i = Math.max(0, Math.min(t.length - 1, Math.round((x - L) / (W - L - Rp) * (t.length - 1))));
+    cross.setAttribute("x1", X(i)); cross.setAttribute("x2", X(i)); cross.setAttribute("visibility", "visible");
+    dot.setAttribute("cx", X(i)); dot.setAttribute("cy", Y(ys[i])); dot.setAttribute("visibility", "visible");
+    tip.hidden = false; tip.style.left = (18 + X(i) * r.width / W) + "px"; tip.style.top = (8 + Y(ys[i]) * r.height / H) + "px";
+    tip.innerHTML = `<b>${accTxt(ys[i])}</b>edge after ${roundsAt(i)} rounds`;
+  };
+  hit.onpointerleave = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); };
 }
 
 /* ---------------- settings ---------------- */

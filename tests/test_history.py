@@ -63,8 +63,8 @@ class History(unittest.TestCase):
     def test_calibration_per_mode(self):
         for mode, p in (("paper", 0.9), ("live", 0.1), (None, 0.9)):   # None = row from before modes were stored
             self.led.record_snapshot(ts=self.T, mode=mode, series="KXBTC15M", ticker="KXBTC15M-A-1900",
-                                     tau=300, spot=1, strike=1, sigma=0.5, p_model=p, yes_bid=0.5, yes_ask=0.5)
-        self.led.db.execute("UPDATE snapshots SET result='yes'")
+                                     close_ts=self.T, tau=300, spot=1, strike=1, sigma=0.5, p_model=p, yes_bid=0.5, yes_ask=0.5)
+        self.led.settle_snapshots("KXBTC15M-A-1900", "yes")
         self.assertEqual(self.led.calibration("paper")["n"], 2)
         self.assertAlmostEqual(self.led.calibration("live")["model"], 0.81)
         self.assertEqual(self.led.calibration("demo")["n"], 0)

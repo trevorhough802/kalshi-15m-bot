@@ -35,7 +35,8 @@ from .ledger import Ledger
 DB_PATH = "bot.db"
 KEY_FILE = "kalshi_private_key.pem"
 LEDGER_MODE = {"practice": "paper", "demo": "demo", "real": "live"}
-VERDICT_TARGET = 600
+VERDICT_TARGET = 100      # rounds for a firm answer
+VERDICT_MIN = 30          # rounds before any verdict
 
 log = logging.getLogger("app")
 
@@ -126,8 +127,19 @@ class AppState:
         self.started = time.time()
         self._bal_cache: dict[str, tuple[float, float | None]] = {}
         self._bal_pending: set[str] = set()
+        self._acc_cache: dict[tuple, tuple] = {}
+        self._stopped_settle_next: dict[str, float] = {}
+        self._stopped_settle_tries: dict[str, int] = {}
 
     # --------------------------------------------------------------- updates
+    def settle_loop(self) -> None:
+        while True:
+            time.sleep(10)
+            try:
+                self.settle_while_stopped()
+            except Exception as e:
+                log.debug("scoring while stopped failed: %s", e)
+
     def update_loop(self) -> None:
         """Check at launch and every 6 hours. Installs by itself only right after launch,
         while the bot isn't running; later it downloads and waits for 'Restart to update'."""
@@ -208,7 +220,7 @@ class AppState:
                 else:
                     c["live"] = False
                 cards.append(c)
-            cal = led.calibration(lmode)
+            cal = self.accuracy(led, lmode)
         finally:
             led.db.close()
         if mode == "practice":
@@ -224,12 +236,52 @@ class AppState:
             "feed": (None if bot is None else "index" if bot.use_kalshi_ws else "coinbase"),
             "summary": {**sm, "balance": balance},
             "cards": cards,
-            "verdict": {**cal, "target": VERDICT_TARGET},
+            "verdict": {**cal, "target": VERDICT_TARGET, "min": VERDICT_MIN},
             "log": self.logbuf.since(since),
             "detail_log": logging.getLogger().level <= logging.INFO,
             "update": self.updater.view(),
             "restarting": self.restart.is_set(),
         }
+
+    # Practice and Real Money run the same model on the same Kalshi markets, so their accuracy
+    # samples are pooled. Demo trades on Kalshi's test exchange, whose prices are not real.
+    ACCURACY_MODES = {"paper": ("paper", "live"), "live": ("paper", "live"), "demo": ("demo",)}
+
+    def accuracy(self, led: Ledger, lmode: str) -> dict:
+        modes = self.ACCURACY_MODES.get(lmode, (lmode,))
+        key = (modes, led.scored_version(modes))
+        if self._acc_cache.get(modes, (None,))[0] != key:     # recompute only when a round is scored
+            self._acc_cache[modes] = (key, led.calibration(modes))
+        cal = self._acc_cache[modes][1]
+        return {**cal, "pooled": len(modes) > 1}
+
+    def settle_while_stopped(self) -> None:
+        """Score finished rounds even when the bot isn't running (public market data, no key)."""
+        if self.runner.running:
+            return
+        led = Ledger(DB_PATH)
+        try:
+            now = clock.now()
+            pending = [t for t in led.unsettled_tickers(now, grace_s=5)
+                       if self._stopped_settle_next.get(t, 0) <= now][:20]
+            if not pending:
+                return
+            clients = {}
+            for ticker in pending:
+                tries = self._stopped_settle_tries.get(ticker, 0) + 1
+                self._stopped_settle_tries[ticker] = tries
+                self._stopped_settle_next[ticker] = now + min(600.0, 15.0 * tries)
+                row = led.db.execute("SELECT mode FROM snapshots WHERE ticker=? LIMIT 1", (ticker,)).fetchone()
+                env = "demo" if row and row["mode"] == "demo" else "prod"
+                try:
+                    m = clients.setdefault(env, KalshiClient(env)).market(ticker)
+                except Exception:
+                    continue
+                result = (m.get("result") or "").lower()
+                if result in ("yes", "no"):
+                    led.settle_snapshots(ticker, result)
+        finally:
+            led.db.close()
 
     def kalshi_balance(self, mode: str) -> float | None:
         """Kalshi cash for Demo/Real while the bot is stopped: cached, refreshed in the background."""
@@ -540,6 +592,7 @@ def serve(open_window: bool = True, port: int = 0) -> tuple[ThreadingHTTPServer,
     httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app, token, port_ref))
     port_ref[0] = httpd.server_address[1]
     threading.Thread(target=httpd.serve_forever, daemon=True, name="http").start()
+    threading.Thread(target=app.settle_loop, daemon=True, name="scoring").start()
     url = f"http://127.0.0.1:{port_ref[0]}/?t={token}"
     return httpd, app, url
 

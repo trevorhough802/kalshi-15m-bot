@@ -30,6 +30,12 @@ CREATE TABLE IF NOT EXISTS basis (
 );
 CREATE INDEX IF NOT EXISTS ix_trades_ticker ON trades(ticker);
 CREATE INDEX IF NOT EXISTS ix_snap_ticker ON snapshots(ticker);
+CREATE INDEX IF NOT EXISTS ix_trades_mode_ts ON trades(mode, ts);
+-- each finished round's accuracy, scored once (bucket 0 = whole round, 1-4 = by time left)
+CREATE TABLE IF NOT EXISTS round_scores (
+    ticker TEXT, mode TEXT, bucket INTEGER, series TEXT, close_ts REAL,
+    n INTEGER, sbm REAL, smk REAL, PRIMARY KEY (ticker, mode, bucket)
+);
 """
 
 
@@ -51,6 +57,8 @@ class Ledger:
         # which mode recorded each model measurement (older rows were Practice)
         if "mode" not in {r[1] for r in self.db.execute("PRAGMA table_info(snapshots)")}:
             self.db.execute("ALTER TABLE snapshots ADD COLUMN mode TEXT")
+        if not self.db.execute("SELECT 1 FROM round_scores LIMIT 1").fetchone():
+            self._score_rounds("result IN ('yes','no')", ())          # one-time backfill
         self.db.commit()
 
     # ---------------------------------------------------------------- writes
@@ -85,6 +93,7 @@ class Ledger:
                             (result, pnl, t["id"]))
         self.db.execute("UPDATE snapshots SET result=? WHERE ticker=? AND result IS NULL",
                         (result, ticker))
+        self._score_rounds("ticker=?", (ticker,))
         self.db.commit()
         return trades
 
@@ -251,18 +260,131 @@ class Ledger:
                             "FROM exits WHERE ticker=? AND mode=?", (ticker, mode)).fetchone()
         return int(r[0]), r[1]
 
-    def calibration(self, mode: str | None = None) -> dict:
-        where = "" if mode is None else " AND COALESCE(mode,'paper')=?"
-        rows = self.db.execute(
-            "SELECT p_model, (yes_bid+yes_ask)/2 AS mid, result FROM snapshots "
-            "WHERE result IN ('yes','no') AND yes_bid>0 AND yes_ask>0" + where,
-            () if mode is None else (mode,)).fetchall()
+    # ------------------------------------------------------------ accuracy
+    TAU_BUCKETS = ((600, 1e9, "10-15 min left"), (300, 600, "5-10 min left"),
+                   (60, 300, "1-5 min left"), (-1, 60, "Last minute"))
+
+    def settle_snapshots(self, ticker: str, result: str) -> None:
+        """Score a finished round's estimates without touching trades (used while stopped)."""
+        self.db.execute("UPDATE snapshots SET result=? WHERE ticker=? AND result IS NULL",
+                        (result, ticker))
+        self._score_rounds("ticker=?", (ticker,))
+        self.db.commit()
+
+    BUCKET_SQL = "CASE WHEN tau>600 THEN 1 WHEN tau>300 THEN 2 WHEN tau>60 THEN 3 ELSE 4 END"
+
+    def _score_rounds(self, where: str, args: tuple) -> None:
+        """(Re)compute round_scores for the finished rounds matching `where`."""
+        y = "(CASE WHEN result='yes' THEN 1.0 ELSE 0.0 END)"
+        mid = "((yes_bid+yes_ask)/2)"
+        sel = (f"SELECT ticker, COALESCE(mode,'paper'), {{b}}, MAX(series), MAX(close_ts), COUNT(*), "
+               f"SUM((p_model-{y})*(p_model-{y})), SUM(({mid}-{y})*({mid}-{y})) FROM snapshots "
+               f"WHERE ({where}) AND result IN ('yes','no') AND yes_bid>0 AND yes_ask>0 AND yes_ask>=yes_bid "
+               f"GROUP BY ticker, COALESCE(mode,'paper'){{g}}")
+        self.db.execute(f"DELETE FROM round_scores WHERE ticker IN (SELECT DISTINCT ticker FROM snapshots "
+                        f"WHERE ({where}))", args)
+        self.db.execute("INSERT OR REPLACE INTO round_scores " + sel.format(b="0", g=""), args)
+        self.db.execute("INSERT OR REPLACE INTO round_scores " +
+                        sel.format(b=self.BUCKET_SQL, g=", " + self.BUCKET_SQL), args)
+
+    def scored_version(self, modes: tuple[str, ...] | None = None) -> tuple:
+        """Cheap fingerprint that changes whenever a new round is scored."""
+        where, args = self._mode_filter(modes)
+        return tuple(self.db.execute(
+            "SELECT COUNT(*), COALESCE(MAX(rowid),0), COALESCE(SUM(n),0) FROM round_scores WHERE 1=1"
+            + where.replace("COALESCE(mode,'paper')", "mode"), args).fetchone())
+
+    @staticmethod
+    def _mode_filter(modes):
+        if not modes:
+            return "", ()
+        return f" AND COALESCE(mode,'paper') IN ({','.join('?' * len(modes))})", tuple(modes)
+
+    @staticmethod
+    def _rounds_stats(diffs: list[float]) -> tuple[float | None, float | None]:
+        """Mean and standard error of per-round score differences."""
+        n = len(diffs)
+        if not n:
+            return None, None
+        m = sum(diffs) / n
+        if n < 2:
+            return m, None
+        var = sum((d - m) ** 2 for d in diffs) / (n - 1)
+        return m, (var / n) ** 0.5
+
+    @classmethod
+    def _window_se(cls, rows) -> float | None:
+        """Standard error of the mean difference, clustered by 15-minute window."""
+        win: dict[int, list[float]] = {}
+        for r in rows:
+            win.setdefault(round(r["close_ts"]), []).append(r["bm"] - r["mk"])
+        n = sum(len(v) for v in win.values())
+        if len(win) < 2 or not n:
+            return None
+        m = sum(sum(v) for v in win.values()) / n
+        # cluster-robust variance of a mean: sum over windows of (sum of residuals)^2 / n^2
+        g = len(win)
+        var = sum(sum(d - m for d in v) ** 2 for v in win.values()) / n ** 2 * g / (g - 1)
+        return var ** 0.5
+
+    def calibration(self, modes: tuple[str, ...] | str | None = None) -> dict:
+        """Brier scores of the bot's estimates and the market's mid price, against results.
+
+        Every estimate in one 15-minute round shares the same outcome, so they are not
+        independent: the evidence is the number of rounds. Each round is scored as the
+        average over its estimates, and the uncertainty (se) is computed across rounds.
+        diff = bot score - market score (negative = bot more accurate).
+        """
+        if isinstance(modes, str):
+            modes = (modes,)
+        where, args = self._mode_filter(modes)
+        where = where.replace("COALESCE(mode,'paper')", "mode")
+        agg = self.db.execute(
+            "SELECT ticker, bucket, MAX(series) AS series, MAX(close_ts) AS close_ts, SUM(n) AS n, "
+            "SUM(sbm) AS sbm, SUM(smk) AS smk FROM round_scores WHERE n>0" + where +
+            " GROUP BY ticker, bucket ORDER BY close_ts", args).fetchall()
+
+        def rnd(r):
+            return {"ticker": r["ticker"], "series": r["series"], "close_ts": r["close_ts"], "n": r["n"],
+                    "bm": r["sbm"] / r["n"], "mk": r["smk"] / r["n"]}
+        rows = [rnd(r) for r in agg if r["bucket"] == 0]
+        buckets = {i: [rnd(r) for r in agg if r["bucket"] == i] for i in range(1, 5)}
+        out = {"n": sum(r["n"] for r in rows), "rounds": len(rows), "model": None, "market": None,
+               "diff": None, "se": None, "skill": None, "by_coin": [], "by_time": [], "trend": [],
+               "last_close": rows[-1]["close_ts"] if rows else None}
         if not rows:
-            return {"n": 0, "model": None, "market": None}
-        y = [1.0 if r["result"] == "yes" else 0.0 for r in rows]
-        return {"n": len(rows),
-                "model": sum((r["p_model"] - v) ** 2 for r, v in zip(rows, y)) / len(rows),
-                "market": sum((r["mid"] - v) ** 2 for r, v in zip(rows, y)) / len(rows)}
+            return out
+        out["model"] = sum(r["bm"] for r in rows) / len(rows)
+        out["market"] = sum(r["mk"] for r in rows) / len(rows)
+        diffs = [r["bm"] - r["mk"] for r in rows]
+        out["diff"] = sum(diffs) / len(diffs)
+        # the coins' rounds in the same 15 minutes move together (crypto is correlated), so the
+        # uncertainty is measured across time windows, not across individual rounds
+        out["se"] = self._window_se(rows)
+        out["windows"] = len({round(r["close_ts"]) for r in rows})
+        out["skill"] = 1 - out["model"] / out["market"] if out["market"] else None
+        # running total of the difference, round by round (for the trend line)
+        acc, step = 0.0, max(1, len(diffs) // 120)
+        for i, d in enumerate(diffs, 1):
+            acc += d
+            if i % step == 0 or i == len(diffs):
+                out["trend"].append(round(acc / i, 6))
+        coins: dict[str, list] = {}
+        for r in rows:
+            coins.setdefault(r["series"], []).append(r)
+        for series, rs in sorted(coins.items()):
+            m, se = self._rounds_stats([r["bm"] - r["mk"] for r in rs])
+            out["by_coin"].append({"series": series, "rounds": len(rs),
+                                   "model": sum(r["bm"] for r in rs) / len(rs),
+                                   "market": sum(r["mk"] for r in rs) / len(rs), "diff": m, "se": se})
+        for i, (_lo, _hi, label) in enumerate(self.TAU_BUCKETS, 1):
+            rs = buckets[i]
+            m, _ = self._rounds_stats([r["bm"] - r["mk"] for r in rs])
+            out["by_time"].append({"label": label, "rounds": len(rs),
+                                   "model": sum(r["bm"] for r in rs) / len(rs) if rs else None,
+                                   "market": sum(r["mk"] for r in rs) / len(rs) if rs else None,
+                                   "diff": m, "se": self._window_se(rs)})
+        return out
 
     # ------------------------------------------------------------ trade history
     RESULT_SQL = {
