@@ -1,0 +1,433 @@
+"""Desktop app shell: a local HTTP API + HTML interface shown in a chromeless Edge app window.
+
+Security: the server listens on 127.0.0.1 only, checks the Host header (DNS rebinding) and
+requires a random per-launch token on every request, so other web pages on this machine
+cannot drive the bot.
+
+Lifecycle: closing the app window stops the bot and exits.
+"""
+from __future__ import annotations
+
+import collections
+import json
+import logging
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+from cryptography.hazmat.primitives import serialization
+
+from . import settings as S
+from .bot import Bot
+from .client import KalshiClient
+from .ledger import Ledger
+
+DB_PATH = "bot.db"
+KEY_FILE = "kalshi_private_key.pem"
+LEDGER_MODE = {"practice": "paper", "demo": "demo", "real": "live"}
+VERDICT_TARGET = 600
+
+log = logging.getLogger("app")
+
+
+def resource(name: str) -> str:
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    if getattr(sys, "_MEIPASS", None):
+        return os.path.join(base, "kalshi_bot", "web", name)
+    return os.path.join(base, "web", name)
+
+
+# --------------------------------------------------------------------- logging
+class LogBuffer(logging.Handler):
+    def __init__(self, maxlen: int = 3000):
+        super().__init__()
+        self.items: collections.deque = collections.deque(maxlen=maxlen)
+        self.next_id = 1
+        self.lock_ = threading.Lock()
+
+    def emit(self, record):
+        with self.lock_:
+            self.items.append({"id": self.next_id, "ts": record.created,
+                               "level": record.levelname, "msg": record.getMessage()})
+            self.next_id += 1
+
+    def since(self, last_id: int) -> list[dict]:
+        with self.lock_:
+            return [i for i in self.items if i["id"] > last_id][-500:]
+
+
+# ----------------------------------------------------------------------- bot
+class BotRunner:
+    """Owns the bot thread. The Bot (and its SQLite connection) is created inside that thread."""
+
+    def __init__(self):
+        self.bot: Bot | None = None
+        self.thread: threading.Thread | None = None
+        self.error: str | None = None
+        self.stopping = False
+
+    @property
+    def running(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, cfg) -> None:
+        self.error, self.bot, self.stopping = None, None, False
+
+        def target():
+            try:
+                self.bot = Bot(cfg)
+                self.bot.run()
+            except SystemExit as e:
+                self.error = str(e.code)
+            except Exception as e:  # reported to the window
+                self.error = f"{type(e).__name__}: {e}"
+                logging.getLogger("bot").exception("bot crashed")
+
+        self.thread = threading.Thread(target=target, daemon=True, name="bot")
+        self.thread.start()
+
+    def stop(self, wait: float = 0.0) -> None:
+        self.stopping = True
+        if self.bot is not None:
+            self.bot.request_stop()
+        if wait and self.thread is not None:
+            self.thread.join(wait)
+
+
+# ----------------------------------------------------------------------- app
+class AppState:
+    def __init__(self):
+        self.settings = S.load()
+        self.runner = BotRunner()
+        self.logbuf = LogBuffer()
+        self.last_seen = time.time()
+        self.run_mode: str | None = None
+        self.lock = threading.Lock()
+        root = logging.getLogger()
+        root.handlers = [self.logbuf]
+        root.setLevel(logging.WARNING)
+        fh = logging.FileHandler("app.log", encoding="utf-8")
+        fh.setLevel(logging.WARNING)
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        root.addHandler(fh)
+
+    # ---------------------------------------------------------------- state
+    def public_settings(self) -> dict:
+        s = dict(self.settings)
+        s["has_key"] = S.has_key(s)
+        s["key_file_name"] = os.path.basename(s["key_path"]) if s.get("key_path") else ""
+        s["presets"] = S.PRESETS
+        s["advanced"] = [{"name": n, "label": lb, "help": h, "unit": u} for n, lb, h, u in S.ADVANCED]
+        s["coin_names"] = {k: {"name": v[0], "sym": v[1]} for k, v in S.COIN_NAMES.items()}
+        s["app_dir"] = os.getcwd()
+        return s
+
+    def state(self, since: int) -> dict:
+        self.last_seen = time.time()
+        r = self.runner
+        running = r.running
+        bot = r.bot if running else None
+        mode = self.run_mode if running and self.run_mode else self.settings["mode"]
+        lmode = LEDGER_MODE[mode]
+        led = Ledger(DB_PATH)
+        try:
+            sm = led.summary(lmode)
+            cards = []
+            for series, (name, sym) in S.COIN_NAMES.items():
+                c = {"series": series, "name": name, "sym": sym,
+                     "enabled": series in self.settings["coins"]}
+                if bot is not None and series in bot.states:
+                    v = dict(bot.states[series].view)
+                    c.update({k: v.get(k) for k in ("ticker", "open_ts", "close_ts", "spot", "strike",
+                                                     "p", "bid", "ask", "reason", "kind")})
+                    if v.get("ticker"):
+                        n, up, cost = led.position(v["ticker"], lmode)
+                        c["pos"] = {"n": n, "up": up, "cost": cost} if n else None
+                    c["live"] = True
+                else:
+                    c["live"] = False
+                cards.append(c)
+            cal = led.calibration()
+        finally:
+            led.db.close()
+        if mode == "practice":
+            balance = self.settings["paper_bankroll"] + sm["pnl"] - sm["open_cost"]
+        else:
+            balance = getattr(bot, "_balance", None) if bot else None
+        err, r.error = (r.error, None) if not running else (None, r.error)
+        return {
+            "now": time.time(), "running": running, "stopping": running and r.stopping,
+            "mode": mode, "error": err,
+            "feed": (None if bot is None else "index" if bot.use_kalshi_ws else "coinbase"),
+            "summary": {**sm, "balance": balance},
+            "cards": cards,
+            "verdict": {**cal, "target": VERDICT_TARGET},
+            "log": self.logbuf.since(since),
+            "detail_log": logging.getLogger().level <= logging.INFO,
+        }
+
+    def bets(self, mode: str) -> list[dict]:
+        led = Ledger(DB_PATH)
+        try:
+            rows = led.recent_trades(LEDGER_MODE.get(mode, "paper"), 500)
+            return [dict(r) for r in rows]
+        finally:
+            led.db.close()
+
+    # --------------------------------------------------------------- actions
+    def set_mode(self, mode: str) -> dict:
+        if self.runner.running:
+            return {"ok": False, "error": "Stop the bot before switching modes."}
+        if mode not in LEDGER_MODE:
+            return {"ok": False, "error": "Unknown mode."}
+        self.settings["mode"] = mode
+        S.save(self.settings)
+        return {"ok": True}
+
+    def start(self, body: dict) -> dict:
+        with self.lock:
+            if self.runner.running:
+                return {"ok": False, "error": "The bot is already running."}
+            try:
+                cfg = S.to_config(self.settings)
+            except ValueError as e:
+                return {"ok": False, "error": str(e), "goto": "settings"}
+            cfg.db_path = DB_PATH
+            if self.settings["mode"] == "real" and body.get("confirm") != "YES":
+                return {"ok": False, "error": "Type YES to confirm real-money trading."}
+            if os.path.exists(cfg.kill_switch_file):
+                if body.get("remove_stop"):
+                    os.remove(cfg.kill_switch_file)
+                else:
+                    return {"ok": False, "stop_file": True,
+                            "error": "A STOP file in the app folder is blocking new bets."}
+            self.run_mode = self.settings["mode"]
+            self.runner.start(cfg)
+            return {"ok": True}
+
+    def stop(self) -> dict:
+        self.runner.stop()
+        return {"ok": True}
+
+    def save_settings(self, form: dict) -> dict:
+        s = dict(self.settings)
+        errors = []
+        for k in ("key_id", "key_env", "preset"):
+            if k in form:
+                s[k] = str(form[k]).strip()
+        if "coins" in form:
+            s["coins"] = [c for c in form["coins"] if c in S.COIN_NAMES]
+        numeric = ["max_cost_per_market", "max_cost_per_window", "daily_loss_limit", "paper_bankroll",
+                   "kelly_fraction"] + [n for n, *_ in S.ADVANCED]
+        for k in numeric:
+            if k in form:
+                try:
+                    s[k] = float(form[k])
+                except (TypeError, ValueError):
+                    errors.append(f"'{form[k]}' is not a number.")
+        if not s["coins"]:
+            errors.append("Choose at least one coin.")
+        if any(s[k] <= 0 for k in ("max_cost_per_market", "max_cost_per_window",
+                                   "daily_loss_limit", "paper_bankroll")):
+            errors.append("Money limits must be more than $0.")
+        if not 0 < s["kelly_fraction"] <= 1:
+            errors.append("Bet sizing must be between 0 and 1.")
+        if not 0 < s["min_price"] < s["max_price"] < 1:
+            errors.append("Lowest/highest price must be between 0 and 1, lowest first.")
+        if errors:
+            return {"ok": False, "error": " ".join(dict.fromkeys(errors))}
+        self.settings = s
+        S.save(s)
+        return {"ok": True, "settings": self.public_settings()}
+
+    def import_key(self, body: dict) -> dict:
+        content = body.get("content", "")
+        try:
+            serialization.load_pem_private_key(content.encode(), password=None)
+        except Exception:
+            return {"ok": False, "error": "That file isn't a valid private key (.pem/.key). Use the "
+                                          "file Kalshi gave you when you created the API key."}
+        path = os.path.abspath(KEY_FILE)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        self.settings["key_path"] = path
+        S.save(self.settings)
+        return {"ok": True, "settings": self.public_settings()}
+
+    def remove_key(self) -> dict:
+        self.settings.update({"key_path": "", "key_id": ""})
+        S.save(self.settings)
+        return {"ok": True, "settings": self.public_settings()}
+
+    def test_connection(self, body: dict) -> dict:
+        key_id = str(body.get("key_id") or self.settings["key_id"]).strip()
+        env = body.get("key_env") or self.settings["key_env"]
+        path = self.settings["key_path"]
+        if not key_id or not path:
+            return {"ok": False, "error": "Enter your API key ID and import your key file first."}
+        try:
+            bal = KalshiClient(env, key_id, path).balance_dollars()
+            return {"ok": True, "message": f"Connected. Balance ${bal:,.2f}"}
+        except Exception as e:
+            text = str(e)
+            if "401" in text:
+                text = ("Kalshi didn't accept this key. Check the key ID, the key file, and whether "
+                        "it's a Real or Demo key.")
+            elif "403" in text:
+                return {"ok": True, "message": "Connected (read-only key: fine for Practice)."}
+            elif "Connection" in type(e).__name__ or "Timeout" in type(e).__name__:
+                text = "Couldn't reach Kalshi. Check your internet connection."
+            return {"ok": False, "error": text[:220]}
+
+    def set_detail_log(self, on: bool) -> dict:
+        logging.getLogger().setLevel(logging.INFO if on else logging.WARNING)
+        return {"ok": True}
+
+    def finish_onboarding(self) -> dict:
+        self.settings["first_run"] = False
+        S.save(self.settings)
+        return {"ok": True}
+
+
+# -------------------------------------------------------------------- server
+def make_handler(app: AppState, token: str, port_ref: list):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):  # keep quiet
+            pass
+
+        def _allowed(self) -> bool:
+            host = self.headers.get("Host", "")
+            if host not in (f"127.0.0.1:{port_ref[0]}", f"localhost:{port_ref[0]}"):
+                return False
+            q = parse_qs(urlparse(self.path).query)
+            return self.headers.get("X-Token") == token or q.get("t", [""])[0] == token
+
+        def _json(self, obj, code=200):
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if not self._allowed():
+                return self._json({"error": "forbidden"}, 403)
+            u = urlparse(self.path)
+            q = parse_qs(u.query)
+            if u.path == "/":
+                with open(resource("index.html"), encoding="utf-8") as fh:
+                    html = fh.read().replace("__TOKEN__", token)
+                data = html.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            elif u.path == "/api/state":
+                self._json(app.state(int(q.get("since", ["0"])[0] or 0)))
+            elif u.path == "/api/settings":
+                self._json(app.public_settings())
+            elif u.path == "/api/bets":
+                self._json(app.bets(q.get("mode", ["practice"])[0]))
+            else:
+                self._json({"error": "not found"}, 404)
+
+        def do_POST(self):
+            if not self._allowed():
+                return self._json({"error": "forbidden"}, 403)
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                return self._json({"ok": False, "error": "bad request"}, 400)
+            routes = {
+                "/api/start": lambda: app.start(body),
+                "/api/stop": app.stop,
+                "/api/mode": lambda: app.set_mode(body.get("mode", "")),
+                "/api/settings": lambda: app.save_settings(body),
+                "/api/import-key": lambda: app.import_key(body),
+                "/api/remove-key": app.remove_key,
+                "/api/test-connection": lambda: app.test_connection(body),
+                "/api/detail-log": lambda: app.set_detail_log(bool(body.get("on"))),
+                "/api/onboarded": app.finish_onboarding,
+                "/api/open-folder": lambda: (os.startfile(os.getcwd()) if os.name == "nt" else None,
+                                             {"ok": True})[1],
+            }
+            fn = routes.get(urlparse(self.path).path)
+            if fn is None:
+                return self._json({"error": "not found"}, 404)
+            try:
+                self._json(fn())
+            except Exception as e:
+                log.exception("api error")
+                self._json({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
+
+    return Handler
+
+
+def find_browser() -> str | None:
+    candidates = [
+        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"),
+        os.path.expandvars(r"%LocalAppData%\Microsoft\Edge\Application\msedge.exe"),
+        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+    ]
+    for c in candidates:
+        if os.path.exists(c):
+            return c
+    return shutil.which("msedge") or shutil.which("chrome")
+
+
+def serve(open_window: bool = True, port: int = 0) -> tuple[ThreadingHTTPServer, AppState, str]:
+    app = AppState()
+    token = secrets.token_urlsafe(24)
+    port_ref = [0]
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app, token, port_ref))
+    port_ref[0] = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True, name="http").start()
+    url = f"http://127.0.0.1:{port_ref[0]}/?t={token}"
+    return httpd, app, url
+
+
+def main() -> None:
+    if getattr(sys, "frozen", False):
+        os.chdir(os.path.dirname(sys.executable))
+    httpd, app, url = serve()
+    browser = find_browser()
+    proc = None
+    if browser:
+        profile = os.path.join(os.environ.get("LOCALAPPDATA", os.getcwd()), "KalshiBot", "ui-profile")
+        os.makedirs(profile, exist_ok=True)
+        proc = subprocess.Popen([browser, f"--app={url}", f"--user-data-dir={profile}",
+                                 "--window-size=1320,900", "--no-first-run",
+                                 "--no-default-browser-check", "--disable-features=Translate"])
+    else:
+        webbrowser.open(url)
+    try:
+        if proc is not None:
+            proc.wait()  # the app window was closed
+        else:  # plain browser tab: exit when the page stops polling for a while
+            while time.time() - app.last_seen < 180:
+                time.sleep(5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if app.runner.running:
+            app.runner.stop(wait=8)
+        httpd.shutdown()
+
+
+if __name__ == "__main__":
+    main()

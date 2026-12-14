@@ -1,0 +1,19 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Build output (the .exe is attached to GitHub Releases instead)
+build/
+dist/
+*.spec
+
+# Your data, keys and settings - never commit these
+.env
+*.db
+*.db-journal
+*.pem
+*.key
+settings.json
+app.log
+STOP
