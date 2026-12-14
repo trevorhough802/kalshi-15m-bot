@@ -1,0 +1,357 @@
+"""Backtest the fair-value model on historical settled Kalshi 15-minute markets.
+
+Public, unauthenticated data only:
+  * Kalshi settled markets (floor_strike, close_time, result) and 1-minute market candlesticks
+    (the market's own yes bid/ask, our benchmark to beat).
+  * Coinbase 1-minute candles: the spot proxy and the volatility estimate, as in no-key mode.
+
+For every market the model is evaluated at several times to close using only candles that had
+finished by then (no lookahead). Markets are split chronologically: the oldest 70% are the
+training split (tune there only), the newest 30% are held out and give the reported numbers.
+
+Responses are cached under tools/cache/ (git-ignored). Run from the repo root:
+
+    C:\\venvs\\kalshi\\Scripts\\python -m tools.backtest --days 10
+    C:\\venvs\\kalshi\\Scripts\\python -m tools.backtest --days 10 --variant v1.4.2
+    C:\\venvs\\kalshi\\Scripts\\python -m tools.backtest --days 10 --grid      # tunes on training only
+
+Limitations: the live bot also maxes the candle volatility with 5-second realized volatility and
+can stream the settlement index itself; neither has public history, so this scores the
+Coinbase-candle model (no-key mode) at minute boundaries.
+"""
+from __future__ import annotations
+
+import argparse
+import bisect
+import json
+import math
+import os
+import sys
+import time
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+
+import requests
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from kalshi_bot.config import DEFAULT_SERIES, Config  # noqa: E402
+from kalshi_bot.model import prob_yes  # noqa: E402
+from kalshi_bot.spot import ewma_sigma  # noqa: E402
+
+KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
+CB = "https://api.exchange.coinbase.com"
+CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+TAUS = (600, 300, 120, 60)
+TRAIN_FRAC = 0.70
+EPS = 1e-4
+SEC_PER_YEAR = 365 * 86400
+
+_session = requests.Session()
+
+
+# ------------------------------------------------------------------ fetching (cached, polite)
+def _get(url: str, params: dict, cache_key: str | None, sleep: float = 0.2):
+    path = os.path.join(CACHE, cache_key + ".json") if cache_key else None
+    if path and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    for attempt in range(5):
+        time.sleep(sleep * (1 + 4 * attempt))
+        try:
+            r = _session.get(url, params=params, timeout=20)
+            if r.status_code == 429:
+                continue
+            r.raise_for_status()
+            data = r.json()
+            break
+        except (requests.RequestException, ValueError):
+            if attempt == 4:
+                raise
+    else:
+        raise RuntimeError(f"rate limited: {url}")
+    if path:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    return data
+
+
+def iso_ts(s: str) -> int:
+    return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+
+
+def settled_markets(series: str, start_ts: int, end_ts: int) -> list[dict]:
+    out, cursor, page = [], None, 0
+    while True:
+        params = {"series_ticker": series, "status": "settled", "limit": 200,
+                  "min_close_ts": start_ts, "max_close_ts": end_ts}
+        if cursor:
+            params["cursor"] = cursor
+        data = _get(f"{KALSHI}/markets", params, f"mk_{series}_{start_ts}_{end_ts}_{page}")
+        for m in data.get("markets", []):
+            if m.get("result") in ("yes", "no") and m.get("floor_strike") is not None:
+                out.append({"series": series, "ticker": m["ticker"], "strike": float(m["floor_strike"]),
+                            "open_ts": iso_ts(m["open_time"]), "close_ts": iso_ts(m["close_time"]),
+                            "y": 1 if m["result"] == "yes" else 0,
+                            "settle": float(m["expiration_value"]) if m.get("expiration_value") else None})
+        cursor, page = data.get("cursor"), page + 1
+        if not cursor or not data.get("markets"):
+            break
+    return sorted(out, key=lambda m: m["close_ts"])
+
+
+def coinbase_closes(product: str, start_ts: int, end_ts: int) -> dict[int, float]:
+    """{minute start ts: close}. Chunks of 300 minutes aligned to the clock so the cache is reusable."""
+    chunk = 300 * 60
+    closes: dict[int, float] = {}
+    now = time.time()
+    t = start_ts - start_ts % chunk
+    while t < end_ts:
+        a, b = t, t + chunk - 60
+        key = f"cb_{product}_{a}" if b + 3600 < now else None   # only cache finished chunks
+        rows = _get(f"{CB}/products/{product}/candles",
+                    {"granularity": 60, "start": datetime.fromtimestamp(a, timezone.utc).isoformat(),
+                     "end": datetime.fromtimestamp(b, timezone.utc).isoformat()}, key)
+        for c in rows:
+            closes[int(c[0])] = float(c[4])
+        t += chunk
+    return closes
+
+
+def kalshi_quotes(markets: list[dict], batch: int = 20) -> dict[str, dict[int, tuple[float, float]]]:
+    """{ticker: {candle end ts: (yes bid close, yes ask close)}} from 1-minute market candlesticks."""
+    out: dict[str, dict[int, tuple[float, float]]] = {}
+    for i in range(0, len(markets), batch):
+        grp = markets[i:i + batch]
+        params = {"market_tickers": ",".join(m["ticker"] for m in grp),
+                  "start_ts": min(m["open_ts"] for m in grp), "end_ts": max(m["close_ts"] for m in grp),
+                  "period_interval": 1}
+        data = _get(f"{KALSHI}/markets/candlesticks", params, f"kq_{grp[0]['ticker']}_{len(grp)}", sleep=0.1)
+        for mk in data.get("markets", []):
+            q = {}
+            for c in mk.get("candlesticks", []):
+                try:
+                    q[int(c["end_period_ts"])] = (float(c["yes_bid"]["close_dollars"]),
+                                                  float(c["yes_ask"]["close_dollars"]))
+                except (KeyError, TypeError, ValueError):
+                    pass
+            out[mk.get("market_ticker") or mk.get("ticker")] = q
+    return out
+
+
+# ------------------------------------------------------------------ dataset
+@dataclass
+class Series1m:
+    """Dense 1-minute closes (gaps carried forward). closes[i] is the close of minute t0 + 60*i."""
+    t0: int
+    closes: list[float]
+
+    @classmethod
+    def build(cls, raw: dict[int, float]) -> "Series1m":
+        keys = sorted(raw)
+        t0, t1 = keys[0], keys[-1]
+        out, last = [], raw[t0]
+        for t in range(t0, t1 + 60, 60):
+            last = raw.get(t, last)
+            out.append(last)
+        return cls(t0, out)
+
+    def upto(self, ts: int) -> int:
+        """Index of the last minute candle that had finished at `ts` (start <= ts - 60), or -1."""
+        return (ts - 60 - self.t0) // 60 if ts - 60 >= self.t0 else -1
+
+
+@dataclass
+class Row:
+    series: str
+    ticker: str
+    close_ts: int
+    tau: int
+    strike: float
+    spot: float
+    idx: int              # index into the coin's Series1m (last finished candle)
+    y: int
+    mid: float | None     # Kalshi mid at the same moment, if the book was two-sided
+
+
+def build_rows(markets: list[dict], bars: dict[str, Series1m], quotes: dict) -> list[Row]:
+    rows = []
+    for m in markets:
+        s = bars[m["series"]]
+        for tau in TAUS:
+            t = m["close_ts"] - tau
+            i = s.upto(t)
+            if i < 100 or i >= len(s.closes):
+                continue
+            mid = None
+            bq = quotes.get(m["ticker"], {}).get(t)
+            if bq and 0 < bq[0] < bq[1] < 1:
+                mid = (bq[0] + bq[1]) / 2
+            rows.append(Row(m["series"], m["ticker"], m["close_ts"], tau, m["strike"], s.closes[i], i, m["y"], mid))
+    return rows
+
+
+def load(days: int, end_ts: int | None = None, coins: list[str] | None = None, with_quotes: bool = True):
+    end_ts = end_ts or int(time.time()) // 86400 * 86400          # midnight UTC: reproducible cache keys
+    start_ts = end_ts - days * 86400
+    markets, bars, quotes = [], {}, {}
+    for series, product in DEFAULT_SERIES.items():
+        if coins and not any(c.upper() in series for c in coins):
+            continue
+        ms = settled_markets(series, start_ts, end_ts)
+        print(f"{series}: {len(ms)} settled markets", file=sys.stderr)
+        bars[series] = Series1m.build(coinbase_closes(product, start_ts - 2 * 86400, end_ts))
+        if with_quotes:
+            quotes.update(kalshi_quotes(ms))
+        markets += ms
+    return build_rows(markets, bars, quotes), bars
+
+
+def split(rows: list[Row]) -> tuple[list[Row], list[Row]]:
+    closes = sorted({r.close_ts for r in rows})
+    cut = closes[int(len(closes) * TRAIN_FRAC)]
+    return [r for r in rows if r.close_ts < cut], [r for r in rows if r.close_ts >= cut]
+
+
+# ------------------------------------------------------------------ model under test
+@dataclass
+class Params:
+    ewma_lambda: float = 0.94
+    lookback_min: int = 90
+    floor_annual: float = 0.20
+    vol_multiplier: float = Config.vol_multiplier
+    basis_bps: float = Config.basis_bps
+    tail_df: float = Config.tail_df   # >2: Student-t tails with this many degrees of freedom; 0 = normal
+    extra: dict = field(default_factory=dict)
+
+
+def sigma_at(s: Series1m, i: int, p: Params) -> float:
+    floor = p.floor_annual / math.sqrt(SEC_PER_YEAR)
+    sig = ewma_sigma(s.closes[max(0, i - p.lookback_min + 1): i + 1], p.ewma_lambda, floor)
+    return sig if sig is not None else floor * 2.5
+
+
+def predict(r: Row, bars: dict[str, Series1m], p: Params) -> float:
+    sigma = sigma_at(bars[r.series], r.idx, p) * p.vol_multiplier
+    return prob_yes(r.spot, r.strike, float(r.tau), sigma, None, p.basis_bps, tail_df=p.tail_df)
+
+
+# ------------------------------------------------------------------ scoring
+def brier(ps, ys) -> float:
+    return sum((p - y) ** 2 for p, y in zip(ps, ys)) / len(ps) if ps else float("nan")
+
+
+def logloss(ps, ys) -> float:
+    if not ps:
+        return float("nan")
+    tot = 0.0
+    for p, y in zip(ps, ys):
+        p = min(max(p, EPS), 1 - EPS)
+        tot -= math.log(p if y else 1 - p)
+    return tot / len(ps)
+
+
+def calibration(ps, ys, bins: int = 10) -> list[tuple[str, int, float, float]]:
+    out = []
+    for b in range(bins):
+        lo, hi = b / bins, (b + 1) / bins
+        sel = [(p, y) for p, y in zip(ps, ys) if lo <= p < hi or (b == bins - 1 and p == 1.0)]
+        if sel:
+            out.append((f"{lo:.1f}-{hi:.1f}", len(sel), sum(p for p, _ in sel) / len(sel),
+                        sum(y for _, y in sel) / len(sel)))
+    return out
+
+
+def ece(ps, ys, bins: int = 10) -> float:
+    """Expected calibration error: size-weighted |mean predicted - actual rate| across bins."""
+    n = len(ps)
+    return sum(k * abs(mp - ay) for _, k, mp, ay in calibration(ps, ys, bins)) / n if n else float("nan")
+
+
+def score(rows: list[Row], ps: list[float]) -> dict:
+    ys = [r.y for r in rows]
+    res = {"n": len(rows), "brier": brier(ps, ys), "logloss": logloss(ps, ys), "ece": ece(ps, ys),
+           "by_tau": {}, "by_coin": {}}
+    for tau in TAUS:
+        sel = [k for k, r in enumerate(rows) if r.tau == tau]
+        sp, sy = [ps[k] for k in sel], [ys[k] for k in sel]
+        res["by_tau"][tau] = {"n": len(sel), "brier": brier(sp, sy), "logloss": logloss(sp, sy), "ece": ece(sp, sy)}
+    for coin in sorted({r.series for r in rows}):
+        sel = [k for k, r in enumerate(rows) if r.series == coin]
+        sp, sy = [ps[k] for k in sel], [ys[k] for k in sel]
+        res["by_coin"][coin] = {"n": len(sel), "brier": brier(sp, sy), "logloss": logloss(sp, sy)}
+    res["calibration"] = calibration(ps, ys)
+    return res
+
+
+def evaluate(rows: list[Row], bars: dict, p: Params) -> dict:
+    return score(rows, [predict(r, bars, p) for r in rows])
+
+
+def report(name: str, res: dict, market: dict | None = None) -> str:
+    lines = [f"== {name}: n={res['n']}  Brier {res['brier']:.5f}  log loss {res['logloss']:.5f}  ECE {res['ece']:.4f}"]
+    for tau, b in res["by_tau"].items():
+        mk = ""
+        if market:
+            m = market["by_tau"][tau]
+            mk = f"   | market Brier {m['brier']:.5f} LL {m['logloss']:.5f} (n={m['n']})"
+        lines.append(f"   {tau:>4}s left: n={b['n']:<5} Brier {b['brier']:.5f}  LL {b['logloss']:.5f}  ECE {b['ece']:.4f}{mk}")
+    for coin, b in res["by_coin"].items():
+        lines.append(f"   {coin:<9} n={b['n']:<5} Brier {b['brier']:.5f}  LL {b['logloss']:.5f}")
+    lines.append("   calibration (bin, n, mean predicted, actual UP rate):")
+    for lab, k, mp, ay in res["calibration"]:
+        lines.append(f"     {lab}  {k:>5}  {mp:.3f}  {ay:.3f}")
+    return "\n".join(lines)
+
+
+VARIANTS = {
+    "current": Params(),                                    # follows Config defaults
+    "v1.4.2": Params(vol_multiplier=1.15, tail_df=0.0),     # model before the 2026-12-14 change
+    "normal": Params(tail_df=0.0),                          # current volatility, normal tails
+}
+
+
+def grid(train: list[Row], bars: dict, base: Params, field_name: str, values) -> list[tuple[float, float, float]]:
+    out = []
+    for v in values:
+        r = evaluate(train, bars, replace(base, **{field_name: v}))
+        out.append((v, r["brier"], r["logloss"]))
+    return out
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--days", type=int, default=10)
+    ap.add_argument("--coins", nargs="*")
+    ap.add_argument("--variant", default="current", choices=sorted(VARIANTS))
+    ap.add_argument("--no-quotes", action="store_true", help="skip Kalshi market prices")
+    ap.add_argument("--grid", action="store_true", help="tune tail_df / vol_multiplier on the training split")
+    a = ap.parse_args(argv)
+
+    rows, bars = load(a.days, coins=a.coins, with_quotes=not a.no_quotes)
+    train, test = split(rows)
+    print(f"rows: {len(rows)}  train {len(train)}  held-out {len(test)}")
+    if a.grid:
+        base = VARIANTS[a.variant]
+        for name, vals in (("tail_df", (0.0, 3.0, 4.0, 5.0, 6.0, 8.0, 12.0)),
+                           ("vol_multiplier", (0.9, 1.0, 1.05, 1.1, 1.15, 1.2, 1.3))):
+            for v, b, ll in grid(train, bars, base, name, vals):
+                print(f"train {name}={v:<5}  Brier {b:.5f}  LL {ll:.5f}")
+        return
+    p = VARIANTS[a.variant]
+    for name, part in (("train", train), ("held-out", test)):
+        res = evaluate(part, bars, p)
+        quoted = [r for r in part if r.mid is not None]
+        mres = score(quoted, [r.mid for r in quoted]) if quoted else None
+        print(report(f"{a.variant} model, {name}", res, mres))
+        if mres:
+            same = evaluate(quoted, bars, p)
+            print(f"   on the {len(quoted)} rows with a market quote: model Brier {same['brier']:.5f} "
+                  f"LL {same['logloss']:.5f}  vs market Brier {mres['brier']:.5f} LL {mres['logloss']:.5f}")
+
+
+if __name__ == "__main__":
+    main()

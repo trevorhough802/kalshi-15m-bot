@@ -455,7 +455,7 @@ class Bot:
         bias_bps, basis = self.feed_adjustment(st)
         spot_m = spot / (1 + bias_bps * 1e-4)
         realized_m = realized / (1 + bias_bps * 1e-4) if realized is not None else None
-        p = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n)
+        p = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n, cfg.tail_df)
         data = {**base, "spot": spot, "p": p}
 
         fmt = (lambda x: f"{x:,.2f}") if spot >= 100 else (lambda x: f"{x:.4f}")
@@ -478,7 +478,7 @@ class Bot:
         # ---- early exit: sell a held position when the bid beats the model's value of holding
         held_n, held_dir, _ = self.ledger.holding(q.ticker, self.ledger_mode)
         if held_n and cfg.early_exit and tau > cfg.exit_min_tau_s and not (tau <= AVG_WINDOW_S and realized is None):
-            scen = [prob_yes(spot_m, q.strike, tau, sigma * k, realized_m, basis * b, realized_n)
+            scen = [prob_yes(spot_m, q.strike, tau, sigma * k, realized_m, basis * b, realized_n, cfg.tail_df)
                     for k in (cfg.exit_vol_lo, 1.0, cfg.exit_vol_hi) for b in (1.0, cfg.exit_basis_mult)]
             ex, verdict = evaluate_exit(q, bool(held_dir), p, scen, cfg)
             if ex is not None:

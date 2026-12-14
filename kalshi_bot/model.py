@@ -28,13 +28,66 @@ def norm_cdf(x: float) -> float:
     return 0.5 * math.erfc(-x / math.sqrt(2.0))
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for the regularized incomplete beta function (Lentz's method)."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 200):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-12:
+            break
+    return h
+
+
+def _betainc(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbt = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return math.exp(lbt) * _betacf(a, b, x) / a
+    return 1.0 - math.exp(lbt) * _betacf(b, a, 1.0 - x) / b
+
+
+def student_t_cdf(x: float, df: float) -> float:
+    """CDF of Student's t with `df` degrees of freedom (unscaled)."""
+    tail = 0.5 * _betainc(df / 2.0, 0.5, df / (df + x * x))
+    return 1.0 - tail if x >= 0 else tail
+
+
+def std_cdf(z: float, tail_df: float = 0.0) -> float:
+    """CDF of a unit-variance shock: normal, or Student-t rescaled to variance 1 when tail_df > 2."""
+    if tail_df and tail_df > 2.0:
+        return student_t_cdf(z * math.sqrt(tail_df / (tail_df - 2.0)), tail_df)
+    return norm_cdf(z)
+
+
 def prob_yes(spot: float, strike: float, tau_s: float, sigma_per_s: float,
              realized_avg: float | None = None, basis_bps: float = 2.0,
-             realized_n: float | None = None) -> float:
+             realized_n: float | None = None, tail_df: float = 0.0) -> float:
     """P(settlement average >= strike).
 
     realized_avg / realized_n: average and number of seconds of the settlement
     minute already observed (n defaults to 60 - tau).
+    tail_df: 0 = normal shocks; > 2 = Student-t shocks with that many degrees of freedom,
+    scaled to the same variance (fatter tails, more mass near the middle).
     """
     tau = max(tau_s, 0.0)
     var_spot = (sigma_per_s * spot) ** 2
@@ -49,7 +102,7 @@ def prob_yes(spot: float, strike: float, tau_s: float, sigma_per_s: float,
     var += (basis_bps * 1e-4 * spot) ** 2
     if var <= 0:
         return 1.0 if mean >= strike else 0.0
-    return 1.0 - norm_cdf((strike - mean) / math.sqrt(var))
+    return 1.0 - std_cdf((strike - mean) / math.sqrt(var), tail_df)
 
 
 def taker_fee(price: float, count: int, fee_rate: float = 0.07) -> float:
