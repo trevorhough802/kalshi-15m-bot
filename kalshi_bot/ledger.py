@@ -44,6 +44,23 @@ def utc_day_start() -> float:
     return d.timestamp()
 
 
+def gap_mean(newest_first: list[float], halflife: float = 0.0) -> float:
+    """Mean of feed gaps given newest first. halflife > 0 (in rounds): exponentially weighted,
+    weight 0.5 ** (age / halflife), so a drifting gap is followed faster; 0 = plain mean."""
+    if not newest_first:
+        return 0.0
+    if halflife <= 0:
+        return sum(newest_first) / len(newest_first)
+    k = 0.5 ** (1.0 / halflife)
+    num = den = 0.0
+    w = 1.0
+    for x in newest_first:
+        num += w * x
+        den += w
+        w *= k
+    return num / den
+
+
 class Ledger:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path)
@@ -142,15 +159,17 @@ class Ledger:
         self.db.commit()
         return bps
 
-    def basis_stats(self, series: str, last_n: int = 100) -> tuple[float, float, int]:
-        """(mean, standard deviation, count) of the feed-vs-settlement gap in bps."""
+    def basis_stats(self, series: str, last_n: int = 100, halflife: float = 0.0) -> tuple[float, float, int]:
+        """(mean, standard deviation, count) of the feed-vs-settlement gap in bps.
+
+        halflife > 0: the mean weights recent rounds more (see gap_mean); the sd stays a plain one."""
         rows = [r[0] for r in self.db.execute(
             "SELECT bps FROM basis WHERE series=? ORDER BY ts DESC LIMIT ?", (series, last_n))]
         if not rows:
             return 0.0, 0.0, 0
         mean = sum(rows) / len(rows)
         var = sum((x - mean) ** 2 for x in rows) / max(len(rows) - 1, 1)
-        return mean, var ** 0.5, len(rows)
+        return gap_mean(rows, halflife), var ** 0.5, len(rows)
 
     # ----------------------------------------------------------------- reads
     def market_exposure(self, ticker: str) -> tuple[float, int, float, int | None]:

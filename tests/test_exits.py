@@ -119,6 +119,19 @@ class LedgerExits(unittest.TestCase):
         self.assertEqual(n, 3)
         self.assertAlmostEqual(mean, 3.0, places=6)
         self.assertAlmostEqual(sd, 2.0, places=6)
+        # half-life of 1 round: weights 1, 1/2, 1/4 for newest (1), then 5, then 3
+        mean, sd, n = self.led.basis_stats("KXBTC15M", halflife=1.0)
+        self.assertEqual(n, 3)
+        self.assertAlmostEqual(mean, (1.0 + 0.5 * 5.0 + 0.25 * 3.0) / 1.75, places=6)
+        self.assertAlmostEqual(sd, 2.0, places=6)                 # the sd stays a plain one
+
+    def test_gap_mean(self):
+        from kalshi_bot.ledger import gap_mean
+        self.assertEqual(gap_mean([]), 0.0)
+        self.assertEqual(gap_mean([], 5.0), 0.0)
+        self.assertAlmostEqual(gap_mean([1.0, 2.0, 6.0]), 3.0)
+        self.assertAlmostEqual(gap_mean([1.0, 2.0, 6.0], 1e9), 3.0, places=6)   # huge half-life = plain mean
+        self.assertAlmostEqual(gap_mean([1.0, 2.0, 6.0], 1e-6), 1.0, places=6)  # tiny half-life = newest only
 
 
 class Guards(unittest.TestCase):

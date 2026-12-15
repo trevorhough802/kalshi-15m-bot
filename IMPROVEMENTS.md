@@ -473,3 +473,67 @@ Your live data shows a lean towards DOWN (a ≈ −0.25 to −0.28 over 192 roun
 3. **Refit the blend on live `bot.db` snapshots** once there are ~1,000 rounds. The live model includes the 5-second vol
    and fresh ticks, so it may deserve more weight than the no-key backtest model. With this change, the learner will do
    that automatically, and safely, if it's true.
+
+---
+
+## 2026-12-14 23:00: time-dependent blend and a faster-adapting feed gap (NEITHER ADOPTED)
+
+This branch builds on the unmerged 22:00 branch (which carries every earlier run). All 125 tests pass.
+The baseline reproduced exactly: held-out Brier 0.10715, LL 0.32665, ECE 0.0086
+(`--days 30 --end 2026-12-14 --variant current`).
+
+**1. Blend weights that depend on time left (idea #1 from 22:00): REJECTED on training, held-out not used.**
+Logistic fits per time bucket on the training split (27,448 quoted rows), shown as (model weight, market weight):
+600 s (0.18, 0.78), 300 s (0.17, 0.83), 120 s (0.27, 0.75), 60 s (0.20, 0.86). There's no trend with time left.
+Forms with a √(τ/900) or linear-in-τ interaction, 5-fold time-blocked cross-validation on training:
+LL 0.36922 (single pair) → 0.36918, Brier 0.12053 → 0.12051. This is noise, so it wasn't implemented in the bot.
+The learner hitting b = 0.2 at 22:00 isn't a horizon effect.
+
+**2. A faster-adapting feed gap (idea #2 from 22:00): tested, NOT ADOPTED (off by default).**
+New `Config.basis_halflife` (0 = off, the default). When > 0, the learned Coinbase-vs-index gap is an exponentially
+weighted mean of the last `basis_window` settlements (weight 0.5^(age/half-life)), instead of a plain mean.
+The sd stays a plain one. `ledger.gap_mean` is shared by the bot (`basis_stats`) and the harness
+(`Series1m.learned_bias`), so the two can't drift apart. Backtest variant: `--variant gaphl10`.
+
+Training grid (window {100, 200, 400} × half-life {0, 10, 25, 50, 100, 200}): totally flat, Brier 0.10360–0.10362.
+Best was window 100, half-life 10: Brier 0.10362 → 0.10360, LL 0.31732 → 0.31727, but ECE 0.0083 → 0.0088.
+Why it's flat: since the 18:00 market blend, the model gets only ~0.22 of the weight wherever there's a quote,
+so a ~1 bps spot correction barely moves the blended probability.
+
+**Held-out (13,680 evaluations), scored once, before → after (half-life 10):**
+
+| | before | half-life 10 |
+|---|---|---|
+| Brier | **0.10715** | 0.10718 |
+| Log loss | **0.32665** | 0.32669 |
+| ECE | 0.0086 | **0.0081** |
+| 600 s left: Brier / LL / ECE | **0.19771 / 0.57866** / 0.013 | 0.19775 / 0.57873 / **0.011** |
+| 300 s left | **0.13255 / 0.40655** / 0.025 | 0.13257 / 0.40657 / **0.024** |
+| 120 s left | **0.06937 / 0.22382 / 0.012** | 0.06939 / 0.22385 / 0.012 |
+| 60 s left | **0.02896 / 0.09755** / 0.009 | 0.02900 / 0.09762 / 0.009 |
+| BTC / ETH / SOL / XRP Brier | .10698 / .10225 / .10979 / .10958 | .10704 / .10243 / .10978 / .10945 |
+
+Brier improved in only 24% of bootstrap resamples (over 15-minute windows). **Verdict: rejected.** Both Brier and LL got
+slightly worse. The code stays in place, switched off.
+
+**3. Side check (training only): one-sided Kalshi books near the close.** At 60 s and 120 s left, 4,456 training
+rows have only a bid or only an ask, so the blend doesn't apply. The model's Brier there is 0.00000: these rounds are
+already decided, so the quote has nothing to add. Not worth pursuing.
+
+**Your own data.** `bot.db` (read-only) still has 196 rounds of snapshots and only 13 feed-gap records. That's
+too few to refit anything on.
+
+**Takeaway.** With the market blend in place, the 5- and 10-minute buckets are essentially the market's own forecast.
+Changes to the model's spot or volatility move held-out scores by ≤ 0.00005 there. What's left is mostly the
+model-only near-close rows and the blend's form.
+
+**Next ideas, ranked**
+1. **Smaller feed-noise term near the close** (`basis_bps` by horizon). At 14:00, training preferred `basis_bps` → 0 at
+   60 s and 120 s (overall training Brier 0.10520 → 0.10507, before the blend). Near the close the model still
+   carries the most weight. It's one parameter, fit on training. Note that live, after ~10 rounds, the learned sd replaces
+   `basis_bps`, so check the effect on the learned-sd path too.
+2. **Refit the blend on live data** when `bot.db` has ~1,000 rounds. At about 96 rounds a day of paper trading, that's
+   roughly 8–9 more days. The self-learner (22:00) will do this safely by itself, so this is mainly a check.
+3. **Kalshi microprice instead of the mid** in the blend (weight the bid and ask by their sizes, or use the last trade).
+   This needs order book depth history, which the public candlesticks don't have. First check whether the `trades`
+   endpoint gives enough coverage at 5–10 minutes left.

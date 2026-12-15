@@ -39,6 +39,7 @@ if ROOT not in sys.path:
 
 from kalshi_bot import learner  # noqa: E402
 from kalshi_bot.config import DEFAULT_SERIES, Config  # noqa: E402
+from kalshi_bot.ledger import gap_mean  # noqa: E402
 from kalshi_bot.model import horizon_vol_scale, market_blend, prob_yes  # noqa: E402
 from kalshi_bot.spot import blended_sigma  # noqa: E402
 
@@ -152,23 +153,34 @@ class Series1m:
     closes: list[float]
     gaps_ts: list[int] = field(default_factory=list)      # settlement times (sorted) ...
     gaps_cum: list[float] = field(default_factory=lambda: [0.0])  # ... and prefix sums of feed gap bps
+    _ew: dict = field(default_factory=dict, repr=False)            # cache of exponentially weighted means
 
     def set_gaps(self, gaps: list[tuple[int, float]]) -> None:
         """Feed-vs-settlement gaps (close ts, bps) for the learned-basis model, as the bot records them."""
         gaps = sorted(gaps)
         self.gaps_ts = [t for t, _ in gaps]
         self.gaps_cum = [0.0]
+        self._ew = {}
         for _, g in gaps:
             self.gaps_cum.append(self.gaps_cum[-1] + g)
 
-    def learned_bias(self, ts: int, window: int, prior_n: float, delay: int = 60) -> float:
+    def learned_bias(self, ts: int, window: int, prior_n: float, delay: int = 60,
+                     halflife: float = 0.0) -> float:
         """The bot's learned feed bias at `ts`: shrunk mean of the last `window` gaps known by then
-        (a round's gap counts only `delay` seconds after it closed)."""
+        (a round's gap counts only `delay` seconds after it closed). halflife > 0: exponentially
+        weighted mean, exactly as ledger.basis_stats computes it."""
         k = bisect.bisect_right(self.gaps_ts, ts - delay)
         n = min(k, window)
         if n == 0:
             return 0.0
-        mean = (self.gaps_cum[k] - self.gaps_cum[k - n]) / n
+        if halflife > 0:
+            key = (k, n, halflife)
+            mean = self._ew.get(key)
+            if mean is None:
+                gaps = [self.gaps_cum[j + 1] - self.gaps_cum[j] for j in range(k - 1, k - n - 1, -1)]
+                mean = self._ew[key] = gap_mean(gaps, halflife)
+        else:
+            mean = (self.gaps_cum[k] - self.gaps_cum[k - n]) / n
         return n / (n + prior_n) * mean
 
     @classmethod
@@ -266,6 +278,7 @@ class Params:
     vol_long_min: int = Config.vol_long_min
     learn_basis: bool = Config.learn_basis      # remove the learned Coinbase-vs-index gap (no-key mode)
     basis_window: int = Config.basis_window
+    basis_halflife: float = Config.basis_halflife
     basis_prior_n: float = Config.basis_prior_n
     market_blend_model: float = Config.market_blend_model   # static market blend (two-sided book only)
     market_blend_mid: float = Config.market_blend_mid
@@ -285,7 +298,8 @@ def predict(r: Row, bars: dict[str, Series1m], p: Params) -> float:
     sigma = sigma_at(s, r.idx, p) * p.vol_multiplier * horizon_vol_scale(r.tau, p.vol_multiplier_short)
     spot = r.spot
     if p.learn_basis:
-        spot /= 1 + s.learned_bias(r.close_ts - r.tau, p.basis_window, p.basis_prior_n) * 1e-4
+        spot /= 1 + s.learned_bias(r.close_ts - r.tau, p.basis_window, p.basis_prior_n,
+                                       halflife=p.basis_halflife) * 1e-4
     return prob_yes(spot, r.strike, float(r.tau), sigma, None, p.basis_bps, tail_df=p.tail_df)
 
 
@@ -454,6 +468,7 @@ VARIANTS = {
     "longvol": Params(vol_long_weight=0.3, vol_long_min=240),  # 2026-12-14 13:00 test (not adopted)
     "noblend": Params(market_blend_model=1.0, market_blend_mid=0.0),   # before 2026-12-14 18:00 (no market blend)
     "blend": Params(market_blend_model=0.22, market_blend_mid=0.79),   # 2026-12-14 18:00 fit (training split)
+    "gaphl10": Params(basis_halflife=10.0),               # 2026-12-14 23:00 test: faster feed gap (not adopted)
 }
 
 
@@ -487,7 +502,8 @@ def main(argv=None) -> None:
                            ("vol_multiplier", (0.9, 1.0, 1.05, 1.1, 1.15, 1.2, 1.3)),
                            ("vol_multiplier_short", (0.75, 0.8, 0.85, 0.9, 0.95, 1.0)),
                            ("basis_window", (10, 25, 50, 100, 200, 400, 800)),
-                           ("basis_prior_n", (0.0, 5.0, 10.0, 25.0, 50.0))):
+                           ("basis_prior_n", (0.0, 5.0, 10.0, 25.0, 50.0)),
+                           ("basis_halflife", (0.0, 10.0, 25.0, 50.0, 100.0))):
             for v, b, ll in grid(train, bars, base, name, vals):
                 print(f"train {name}={v:<5}  Brier {b:.5f}  LL {ll:.5f}")
         return

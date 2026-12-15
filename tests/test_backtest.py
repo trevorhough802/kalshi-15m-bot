@@ -146,6 +146,19 @@ class LearnedBasis(unittest.TestCase):
     def test_config_window_default(self):
         self.assertEqual(Config().basis_window, 100)
         self.assertEqual(bt.Params().basis_window, Config().basis_window)
+        self.assertEqual(Config().basis_halflife, 0.0)          # 2026-12-14 23:00 test: not adopted
+        self.assertEqual(bt.Params().basis_halflife, Config().basis_halflife)
+
+    def test_learned_bias_halflife_matches_ledger(self):
+        from kalshi_bot.ledger import gap_mean
+        s = bt.Series1m.build({0: 1.0, 60: 1.0})
+        s.set_gaps([(900, 2.0), (1800, 4.0), (2700, -1.0)])
+        self.assertAlmostEqual(s.learned_bias(2760, 100, 0.0, halflife=1.0), gap_mean([-1.0, 4.0, 2.0], 1.0))
+        self.assertAlmostEqual(s.learned_bias(2760, 2, 0.0, halflife=1.0), gap_mean([-1.0, 4.0], 1.0))
+        self.assertAlmostEqual(s.learned_bias(1860, 100, 0.0, halflife=1.0), gap_mean([4.0, 2.0], 1.0))
+        self.assertAlmostEqual(s.learned_bias(2760, 100, 0.0), 5.0 / 3)          # halflife 0 = plain mean
+        s.set_gaps([(900, 3.0)])                                                  # cache is reset
+        self.assertAlmostEqual(s.learned_bias(2760, 100, 0.0, halflife=1.0), 3.0)
 
 
 class NearCloseVolScale(unittest.TestCase):

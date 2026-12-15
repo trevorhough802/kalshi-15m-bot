@@ -106,6 +106,7 @@ class Config:
     learn_basis: bool = True
     basis_prior_n: float = 10.0            # settlements before the learned gap gets half the weight
     basis_window: int = 100                # learn the gap from this many latest settlements per coin
+    basis_halflife: float = 0.0            # >0: weight recent settlements more (half-life in rounds); 0 = plain mean
 
     # --- volatility: live realized vol, jump pauses and scheduled-news pauses
     live_vol_window_s: float = 300.0
