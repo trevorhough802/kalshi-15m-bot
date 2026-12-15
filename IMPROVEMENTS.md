@@ -373,3 +373,35 @@ Better-calibrated probabilities don't automatically mean more profit: watch prac
    snapshots once there are ~1,000 rounds, or let idea 1 do it automatically.
 3. **Horizon-dependent blend** (training only): with a √(τ/900) interaction the learner weights the market a bit more
    early and the model more late; on held-out it was only 0.10741 → 0.10734 in the walk-forward test, so low priority.
+
+---
+
+## 2026-12-14 19:00: learner starting from the blend, measured in the harness only (bot NOT changed; run cut short by usage limit)
+
+`simulate_learner` got two new options: `prior` (where the correction starts and what the ridge pulls towards) and
+`judge_vs_fallback` (the correction must beat the static blend, not the raw model, before it is used). This is
+harness-only; `learner.py` is unchanged. Walk-forward, no tuning (the prior is the 18:00 training-split fit).
+Note: this run's data window ends at run time (`load(30)`), not 2026-12-14 00:00 UTC, so numbers differ from the 18:00 entry.
+
+| held-out (13,680) | Brier | LL | ECE |
+|---|---|---|---|
+| blend alone | 0.10896 | 0.33165 | 0.0081 |
+| learner as live today (prior raw, judged vs raw) | 0.10915 | 0.33239 | 0.0107 |
+| **learner with prior = blend, judged vs blend** | **0.10898** | **0.33157** | **0.0083** |
+| prior = blend, judged vs raw | 0.10915 | 0.33248 | 0.0100 |
+
+- Versus today's as-live learner, the new version is better in every time bucket (600/300/120/60 s Brier
+  .19551/.13754/.07176/.03178 → .19534/.13728/.07163/.03168) and on every coin (BTC equal), and ECE improves in every bucket.
+- The comparison that matters is judging against the blend. Changing only the prior doesn't help.
+- Versus the blend alone it's a wash (Brier +0.00002, LL −0.00008). The gate switched on for only 2,140 rows.
+  So the gain comes from the learner no longer making things *worse* than the blend.
+
+**Not yet adopted:** this needs a `learner.py` change and tests. The change: a `prior` taken from
+`Config.market_blend_*`, and the evidence measured as `learned − base`, with a new `base` column in
+`learner_rounds` that is backfilled from the snapshots and recomputed whenever the prior changes.
+
+**Next ideas, ranked**
+1. Implement the change above in `learner.py` (+ tests). The expected held-out effect as live is
+   Brier 0.10915 → 0.10898, LL 0.33239 → 0.33157.
+2. Pin the harness end date (e.g. `--end 2026-12-14`) so runs are comparable across entries.
+3. Refit the blend weights on live `bot.db` snapshots once ~1,000 rounds exist.

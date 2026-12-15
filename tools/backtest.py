@@ -349,10 +349,10 @@ def evaluate(rows: list[Row], bars: dict, p: Params) -> dict:
 
 
 # ------------------------------------------------------------------ self-learner, walk-forward
-def _fit_np(x1, x2, y, w, start, ridge):
+def _fit_np(x1, x2, y, w, start, ridge, prior=learner.PRIOR):
     """learner.fit, vectorised with numpy (same Newton steps, ridge and bounds)."""
     import numpy as np
-    prior = np.array(learner.PRIOR)
+    prior = np.array(prior)
     th = np.array(start, dtype=float)
     X = np.stack([np.ones_like(x1), x1, x2], axis=1)
     for _ in range(25):
@@ -373,7 +373,8 @@ def _fit_np(x1, x2, y, w, start, ridge):
 def simulate_learner(rows: list[Row], raw: list[float], always_on: bool = False,
                      half_life_s: float = learner.HALF_LIFE_S, ridge: float = learner.RIDGE,
                      min_rounds: int = learner.MIN_ROUNDS, evidence_rounds: int = learner.EVIDENCE_ROUNDS,
-                     max_points: int = learner.MAX_POINTS, fallback=None) -> tuple[list[float], dict]:
+                     max_points: int = learner.MAX_POINTS, fallback=None,
+                     prior: tuple = learner.PRIOR, judge_vs_fallback: bool = False) -> tuple[list[float], dict]:
     """Replay the v1.5.0 self-learner (learner.py) over `rows` in time order, without lookahead.
 
     As live: every round is first scored with the correction as it stood before its result was known,
@@ -381,13 +382,15 @@ def simulate_learner(rows: list[Row], raw: list[float], always_on: bool = False,
     window and is USED only while it beats the raw model on the latest `evidence_rounds` rounds with 95%
     confidence (clustered by window). Rows without a two-sided quote keep the raw probability; while the
     correction is not used, quoted rows get `fallback(row, raw)` (the static market blend) if given.
+    `prior` is where the correction starts and what its ridge pulls towards; with `judge_vs_fallback`
+    it must beat the fallback (not the raw model) to be used, as learner.py does since 2026-12-14 19:00.
     Returns (probabilities the bot would have used, summary)."""
     import numpy as np
     by_win: dict[int, list[int]] = {}
     for k, r in enumerate(rows):
         by_win.setdefault(r.close_ts, []).append(k)
     out = list(raw)
-    params, active = learner.PRIOR, False
+    params, active = tuple(prior), False
     pts: list[tuple] = []                                  # (close_ts, x1, x2, y, weight)
     ev: list[tuple[int, float]] = []                       # (close_ts, learned - raw) per round
     on_rows = 0
@@ -407,7 +410,9 @@ def simulate_learner(rows: list[Row], raw: list[float], always_on: bool = False,
             if not q:
                 continue
             y = rows[q[0]].y
-            d = sum((learner.apply(params, raw[k], rows[k].mid) - y) ** 2 - (raw[k] - y) ** 2 for k in q) / len(q)
+            base = [fallback(rows[k], raw[k]) if (fallback and judge_vs_fallback) else raw[k] for k in q]
+            d = sum((learner.apply(params, raw[k], rows[k].mid) - y) ** 2 - (b - y) ** 2
+                    for k, b in zip(q, base)) / len(q)
             ev.append((w, d))
             for k in q:
                 _, x1, x2 = learner.features(raw[k], rows[k].mid)
@@ -417,7 +422,7 @@ def simulate_learner(rows: list[Row], raw: list[float], always_on: bool = False,
         recent = pts[-max_points:]
         a = np.array(recent)
         decay = 0.5 ** ((w - a[:, 0]) / half_life_s)
-        params = _fit_np(a[:, 1], a[:, 2], a[:, 3], a[:, 4] * decay, params, ridge)
+        params = _fit_np(a[:, 1], a[:, 2], a[:, 3], a[:, 4] * decay, params, ridge, prior)
         diff, se = learner._clustered(ev[-evidence_rounds:])
         active = (len(ev[-evidence_rounds:]) >= min_rounds and diff is not None and se is not None
                   and diff + 1.96 * se < 0)
