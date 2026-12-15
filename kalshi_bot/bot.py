@@ -15,7 +15,7 @@ from .client import KalshiClient, KalshiError
 from .config import CF_INDEX, Config
 from .feeds import CoinbaseWS, KalshiWS, SpotState
 from .guards import jump_z, quiet_reason, realized_sigma
-from .learner import LEDGER_GROUP, Learner
+from .learner import LEDGER_GROUP, Learner, prior_for
 from .ledger import Ledger, utc_day_start
 from .model import AVG_WINDOW_S, horizon_vol_scale, market_blend, prob_yes, taker_fee
 from .spot import VolEstimator
@@ -88,7 +88,7 @@ class Bot:
         self.order_rtt_ms: float | None = None
         for st in self.states.values():
             st.basis = self.ledger.basis_stats(st.series, self.cfg.basis_window)
-        self.learner = Learner(cfg.db_path, LEDGER_GROUP.get(self.ledger_mode, "pooled"))
+        self.learner = Learner(cfg.db_path, LEDGER_GROUP.get(self.ledger_mode, "pooled"), prior_for(cfg))
         self._learn_wake: asyncio.Event | None = None
 
     # ------------------------------------------------------------- plumbing
@@ -372,11 +372,12 @@ class Bot:
             if self.learner.active != was:
                 was = self.learner.active
                 if was:
-                    log.warning("Self-learning switched ON: it beat the raw model on %d unseen rounds "
-                                "(%.1f%% more accurate).", st["rounds"], 100 * (st.get("gain") or 0))
+                    log.warning("Self-learning switched ON: it beat %s on %d unseen rounds "
+                                "(%.1f%% more accurate).", st.get("base_name", "the raw model"), st["rounds"],
+                                100 * (st.get("gain") or 0))
                 else:
                     log.warning("Self-learning switched OFF: it is no longer clearly more accurate "
-                                "than the raw model, so the bot uses the raw model.")
+                                "than %s, so the bot uses that.", st.get("base_name", "the raw model"))
 
     def learn_basis(self, ticker: str, m: dict) -> None:
         """No-key mode: compare our feed's final-minute average with the official settlement value."""

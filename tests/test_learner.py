@@ -1,6 +1,7 @@
 import math
 import os
 import random
+import sqlite3
 import tempfile
 import unittest
 
@@ -129,6 +130,115 @@ class LearnerTest(unittest.TestCase):
         self.assertEqual(lr.adjust(0.8, 0.0, 0.5), 0.8)          # no bid: raw model
         lr.active = False
         self.assertEqual(lr.adjust(0.8, 0.5, 0.52), 0.8)
+
+
+BLEND = (0.0, 0.22, 0.79)
+
+
+class PriorTest(unittest.TestCase):
+    """Since 2026-12-14 22:00 the learner starts from the market blend and must beat it."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self.dir.name, "bot.db")
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def rounds(self):
+        db = sqlite3.connect(self.db)
+        try:
+            return db.execute("SELECT ticker, raw, learned, base FROM learner_rounds WHERE n>0 "
+                              "ORDER BY close_ts, ticker").fetchall()
+        finally:
+            db.close()
+
+    def expected_base(self, ticker, prior):
+        db = sqlite3.connect(self.db)
+        try:
+            rows = db.execute("SELECT COALESCE(p_raw, p_model), yes_bid, yes_ask, result FROM snapshots "
+                              "WHERE ticker=? ORDER BY ts", (ticker,)).fetchall()
+        finally:
+            db.close()
+        y = 1 if rows[0][3] == "yes" else 0
+        return sum((apply(prior, p, (b + a) / 2) - y) ** 2 for p, b, a, _ in rows) / len(rows)
+
+    def test_prior_for_config(self):
+        from kalshi_bot.config import Config
+        self.assertTrue(Config().learner_prior_blend)
+        self.assertEqual(L.prior_for(Config()), BLEND)
+        self.assertEqual(L.prior_for(Config(learner_prior_blend=False)), L.PRIOR)
+        self.assertEqual(L.prior_for(Config(market_blend_model=1.0, market_blend_mid=0.0)), L.PRIOR)
+
+    def test_prior_matches_static_blend(self):
+        from kalshi_bot.model import market_blend
+        for p, b, a in ((0.8, 0.5, 0.52), (0.1, 0.3, 0.33), (0.97, 0.9, 0.95)):
+            self.assertAlmostEqual(apply(BLEND, p, (b + a) / 2), market_blend(p, b, a, 0.22, 0.79), places=12)
+
+    def test_fit_pulls_towards_prior(self):
+        self.assertEqual(fit([], prior=BLEND), BLEND)
+        pts = [(1.0, 0.5, 1, 1.0), (-1.0, -0.5, 0, 1.0)] * 3
+        th = fit(pts, start=BLEND, ridge=1e6, prior=BLEND)
+        for x, want in zip(th, BLEND):
+            self.assertAlmostEqual(x, want, places=3)
+
+    def test_base_is_the_blend_and_first_round_is_scored_by_it(self):
+        simulate(self.db, 1, lambda t, r: sig(2 * t))
+        Learner(self.db, prior=BLEND).update()
+        for ticker, raw, learned, base in self.rounds():
+            self.assertAlmostEqual(base, self.expected_base(ticker, BLEND), places=9)
+            self.assertAlmostEqual(learned, base, places=9)      # nothing learned yet: it IS the blend
+            self.assertNotAlmostEqual(raw, base, places=6)
+
+    def test_judged_against_base_not_raw(self):
+        simulate(self.db, 60, lambda t, r: sig(2.5 * t))
+        lr = Learner(self.db, prior=BLEND)
+        lr.update()
+        rows = self.rounds()[-L.EVIDENCE_ROUNDS:]
+        diff = sum(learned - base for _, _, learned, base in rows) / len(rows)
+        self.assertAlmostEqual(lr.status["diff"], diff, places=9)
+        self.assertEqual(lr.status["base_name"], "the model blended with the market price")
+        # make the base unbeatable: the learner must stay off even though it beats the raw model
+        db = sqlite3.connect(self.db)
+        db.execute("UPDATE learner_rounds SET base = learned - 0.05")
+        db.commit()
+        db.close()
+        lr = Learner(self.db, prior=BLEND)
+        self.assertFalse(lr.active)
+        self.assertGreater(lr.status["diff"], 0)
+
+    def test_prior_change_rescores_rounds(self):
+        simulate(self.db, 20, lambda t, r: sig(2 * t), seed=7)
+        old = Learner(self.db)                    # v1.5.0 behaviour: prior = raw model
+        old.update()
+        for _, raw, _, base in self.rounds():
+            self.assertAlmostEqual(base, raw, places=12)
+        learned_before = [r[2] for r in self.rounds()]
+        new = Learner(self.db, prior=BLEND)
+        self.assertFalse(new.active)              # base not rescored yet: may not switch on
+        self.assertEqual(new.update(), 0)         # no new rounds, but the rounds are rescored
+        rows = self.rounds()
+        for ticker, _, _, base in rows:
+            self.assertAlmostEqual(base, self.expected_base(ticker, BLEND), places=9)
+        self.assertEqual([r[2] for r in rows], learned_before)   # honest out-of-sample scores kept
+        self.assertEqual(new.update(), 0)
+        db = new._connect()
+        try:
+            self.assertEqual(new._stored_prior(db), new._prior_key())
+        finally:
+            db.close()
+
+    def test_upgrades_v15_database(self):
+        db = sqlite3.connect(self.db)
+        db.execute("CREATE TABLE learner_rounds (ticker TEXT, grp TEXT, series TEXT, close_ts REAL, n INTEGER, "
+                   "raw REAL, learned REAL, PRIMARY KEY (ticker, grp))")
+        db.execute("INSERT INTO learner_rounds VALUES ('T','pooled','S',1.0,3,0.2,0.18)")
+        db.commit()
+        db.close()
+        lr = Learner(self.db, prior=BLEND)
+        self.assertEqual(lr.status["rounds"], 1)
+        self.assertAlmostEqual(lr.status["diff"], -0.02, places=9)   # no base yet: vs the raw model
+        self.assertFalse(lr.active)
 
 
 if __name__ == "__main__":

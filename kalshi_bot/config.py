@@ -95,8 +95,12 @@ class Config:
     paper_fill_ratio: float = 0.75         # share of the displayed size we assume we'd actually get
 
     # --- self-learning: a small correction fitted on settled rounds, refitted after every round;
-    #     used only once it has proven more accurate than the raw model on rounds it hadn't seen
+    #     used only once it has proven more accurate than the market blend (or the raw model) on
+    #     rounds it hadn't seen
     self_learn: bool = True
+    # Start the self-learner from the market blend above and switch it on only once it beats that
+    # blend (False: start from and judge against the raw model, as in v1.5.0).
+    learner_prior_blend: bool = True
 
     # --- price-feed gap learning (no-key mode): Coinbase vs. the settlement index
     learn_basis: bool = True

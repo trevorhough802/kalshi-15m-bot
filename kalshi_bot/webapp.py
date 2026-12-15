@@ -31,7 +31,8 @@ from .datadir import data_dir, migrate
 from .updater import CHECK_EVERY_S, Updater, cleanup_old
 from .bot import Bot, friendly_kalshi_error
 from .client import KalshiClient
-from .learner import GROUPS, LEDGER_GROUP, Learner
+from .config import Config
+from .learner import GROUPS, LEDGER_GROUP, Learner, prior_for
 from .ledger import Ledger
 
 DB_PATH = "bot.db"
@@ -165,7 +166,8 @@ class AppState:
     def learn_while_stopped(self) -> None:
         """Keep learning from finished rounds while the bot is stopped (the bot does it while running)."""
         if not self.learners:
-            self.learners = {g: Learner(DB_PATH, g) for g in GROUPS}
+            prior = prior_for(Config())        # same defaults the bot runs with
+            self.learners = {g: Learner(DB_PATH, g, prior) for g in GROUPS}
         if self.runner.running:
             return
         for lr in self.learners.values():

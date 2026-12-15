@@ -11,12 +11,17 @@ and c blends in what the market knows. Only 3 numbers are learned, so it can't m
 It is refitted within seconds of every round's result, on recent rounds (older rounds fade
 out with a 7-day half-life, so it follows changing markets).
 
-Safety: the bot only USES the learned probability once it has PROVEN better than the raw model
-on rounds it had not seen yet. Each finished round is scored first with the correction as it
+Safety: the bot only USES the learned probability once it has PROVEN better than what the bot
+uses otherwise (its "base": the static market blend from model.market_blend, or the raw model when
+that blend is off) on rounds it had not seen yet. Each finished round is scored first with the correction as it
 was before that round's result was known, and only then added to the training data. The
 correction is switched on only when, over the latest rounds, it beats the raw model with 95%
 confidence (uncertainty clustered by 15-minute window, because the coins move together). If it
-stops beating the raw model it switches itself off again.
+stops beating the base it switches itself off again.
+
+The correction starts from the base (`prior`) and its ridge pulls towards it, so with little data
+it simply reproduces what the bot already does. When the prior changes (e.g. new blend weights),
+every round's base score is recomputed from the snapshots before the learner may switch on again.
 """
 from __future__ import annotations
 
@@ -25,9 +30,9 @@ import sqlite3
 import threading
 import time
 
-PRIOR = (0.0, 1.0, 0.0)          # a, b, c: "no correction"
+PRIOR = (0.0, 1.0, 0.0)          # a, b, c: "no correction" (the raw model)
 BOUNDS = ((-1.0, 1.0), (0.2, 2.0), (0.0, 1.5))
-RIDGE = 10.0                     # pull towards no correction, in rounds' worth of evidence
+RIDGE = 10.0                     # pull towards the prior, in rounds' worth of evidence
 POINTS_PER_ROUND = 8             # estimates sampled per round for training
 MAX_POINTS = 32000               # ~4,000 recent rounds
 HALF_LIFE_S = 7 * 86400.0
@@ -43,9 +48,10 @@ CREATE TABLE IF NOT EXISTS learner_state (
     grp TEXT PRIMARY KEY, a REAL, b REAL, c REAL, rounds INTEGER, updated REAL
 );
 CREATE TABLE IF NOT EXISTS learner_rounds (
-    ticker TEXT, grp TEXT, series TEXT, close_ts REAL, n INTEGER, raw REAL, learned REAL,
+    ticker TEXT, grp TEXT, series TEXT, close_ts REAL, n INTEGER, raw REAL, learned REAL, base REAL,
     PRIMARY KEY (ticker, grp)
 );
+CREATE TABLE IF NOT EXISTS learner_meta (grp TEXT PRIMARY KEY, prior TEXT);
 CREATE TABLE IF NOT EXISTS learner_points (
     grp TEXT, close_ts REAL, ticker TEXT, p REAL, mid REAL, y INTEGER, w REAL
 );
@@ -94,17 +100,24 @@ def _solve3(m, v):
     return [a[i][3] / a[i][i] for i in range(3)]
 
 
-def fit(points, start=PRIOR, ridge: float = RIDGE, iters: int = 25):
-    """Weighted logistic regression with a ridge pull towards PRIOR (Newton's method).
+def prior_for(cfg) -> tuple[float, float, float]:
+    """The learner's starting point for a Config: the static market blend, unless switched off."""
+    if not getattr(cfg, "learner_prior_blend", False):
+        return PRIOR
+    return (0.0, float(cfg.market_blend_model), float(cfg.market_blend_mid))
+
+
+def fit(points, start=PRIOR, ridge: float = RIDGE, iters: int = 25, prior=PRIOR):
+    """Weighted logistic regression with a ridge pull towards `prior` (Newton's method).
 
     points: iterable of (x1, x2, y, w) with x = logit(p_model), logit(mid).
     """
     pts = list(points)
     if not pts:
-        return PRIOR
+        return tuple(prior)
     th = list(start)
     for _ in range(iters):
-        g = [ridge * (th[i] - PRIOR[i]) for i in range(3)]
+        g = [ridge * (th[i] - prior[i]) for i in range(3)]
         h = [[ridge if i == j else 0.0 for j in range(3)] for i in range(3)]
         for x1, x2, y, w in pts:
             p = _sigmoid(th[0] + th[1] * x1 + th[2] * x2)
@@ -128,7 +141,7 @@ def fit(points, start=PRIOR, ridge: float = RIDGE, iters: int = 25):
 
 
 def _clustered(rows) -> tuple[float | None, float | None]:
-    """Mean of (learned - raw) per round and its standard error clustered by 15-min window."""
+    """Mean of (learned - base) per round and its standard error clustered by 15-min window."""
     win: dict[int, list[float]] = {}
     for close_ts, d in rows:
         win.setdefault(round(close_ts), []).append(d)
@@ -146,11 +159,12 @@ def _clustered(rows) -> tuple[float | None, float | None]:
 class Learner:
     """One learner per evidence group: Practice + Real are pooled, Demo is separate."""
 
-    def __init__(self, db_path: str, group: str = "pooled"):
+    def __init__(self, db_path: str, group: str = "pooled", prior=PRIOR):
         self.db_path = db_path
         self.group = group
         self.modes = GROUPS[group]
-        self.params = PRIOR
+        self.prior = tuple(float(x) for x in prior)
+        self.params = self.prior
         self.active = False
         self.status: dict = {}
         db = self._connect()
@@ -167,12 +181,23 @@ class Learner:
         if cols and "p_raw" not in cols:
             db.execute("ALTER TABLE snapshots ADD COLUMN p_raw REAL")
             db.commit()
+        if "base" not in {r[1] for r in db.execute("PRAGMA table_info(learner_rounds)")}:
+            db.execute("ALTER TABLE learner_rounds ADD COLUMN base REAL")   # databases from v1.5.0
+            db.commit()
         return db
+
+    def _prior_key(self) -> str:
+        return ",".join(f"{x:.6g}" for x in self.prior)
+
+    def _stored_prior(self, db) -> str | None:
+        r = db.execute("SELECT prior FROM learner_meta WHERE grp=?", (self.group,)).fetchone()
+        return r[0] if r else None
 
     # ------------------------------------------------------------- use
     def adjust(self, p: float, yes_bid: float, yes_ask: float, fallback=None) -> float:
         """The probability the bot should use: learned when proven, else the raw model
-        (or `fallback(p, yes_bid, yes_ask)`, e.g. the static market blend, when given)."""
+        (or `fallback(p, yes_bid, yes_ask)`, e.g. the static market blend, when given; it should
+        match `prior`, since that is what the learner had to beat)."""
         params, active = self.params, self.active     # one consistent read (refits swap these)
         if not active or not (0 < yes_bid <= yes_ask < 1):
             return fallback(p, yes_bid, yes_ask) if fallback else p
@@ -187,11 +212,48 @@ class Learner:
         with _lock:
             db = self._connect()
             try:
-                added = self._update(db, time.monotonic() + max_seconds)
+                deadline = time.monotonic() + max_seconds
+                self._sync_prior(db)
+                added = self._update(db, deadline)
                 self._reload(db)
                 return added
             finally:
                 db.close()
+
+    def _snapshot_rows(self, db, ticker: str):
+        ph = ",".join("?" * len(self.modes))
+        return db.execute(
+            f"SELECT COALESCE(p_raw, p_model) AS p, yes_bid, yes_ask, result FROM snapshots "
+            f"WHERE ticker=? AND result IN ('yes','no') AND COALESCE(mode,'paper') IN ({ph}) "
+            f"AND yes_bid>0 AND yes_ask>=yes_bid AND yes_ask<1 AND COALESCE(p_raw, p_model) IS NOT NULL ORDER BY ts",
+            (ticker, *self.modes)).fetchall()
+
+    def _sync_prior(self, db: sqlite3.Connection) -> None:
+        """When the prior (the base to beat) changed, rescore every learned round against the new
+        base and restart the fit from it. Rounds keep their honest out-of-sample `learned` scores."""
+        key = self._prior_key()
+        if self._stored_prior(db) == key:
+            return
+        rounds = db.execute("SELECT ticker, raw FROM learner_rounds WHERE grp=? AND n>0",
+                            (self.group,)).fetchall()
+        for r in rounds:
+            if self.prior == PRIOR:
+                base = r["raw"]
+            else:
+                rows = self._snapshot_rows(db, r["ticker"])
+                if not rows:
+                    base = r["raw"]
+                else:
+                    y = 1 if rows[0]["result"] == "yes" else 0
+                    base = sum((apply(self.prior, s["p"], (s["yes_bid"] + s["yes_ask"]) / 2) - y) ** 2
+                               for s in rows) / len(rows)
+            db.execute("UPDATE learner_rounds SET base=? WHERE ticker=? AND grp=?", (base, r["ticker"], self.group))
+        if db.execute("SELECT 1 FROM learner_points WHERE grp=? LIMIT 1", (self.group,)).fetchone():
+            self._refit(db, self.prior)
+        else:
+            db.execute("DELETE FROM learner_state WHERE grp=?", (self.group,))
+        db.execute("INSERT OR REPLACE INTO learner_meta VALUES (?,?)", (self.group, key))
+        db.commit()
 
     def _update(self, db: sqlite3.Connection, deadline: float) -> int:
         ph = ",".join("?" * len(self.modes))
@@ -211,24 +273,22 @@ class Learner:
         added = 0
         for i, w in enumerate(order, 1):
             for r in windows[w]:
-                rows = db.execute(
-                    f"SELECT COALESCE(p_raw, p_model) AS p, yes_bid, yes_ask, result FROM snapshots "
-                    f"WHERE ticker=? AND result IN ('yes','no') AND COALESCE(mode,'paper') IN ({ph}) "
-                    f"AND yes_bid>0 AND yes_ask>=yes_bid AND yes_ask<1 AND COALESCE(p_raw, p_model) IS NOT NULL ORDER BY ts",
-                    (r["ticker"], *self.modes)).fetchall()
+                rows = self._snapshot_rows(db, r["ticker"])
                 if not rows:
-                    db.execute("INSERT OR REPLACE INTO learner_rounds VALUES (?,?,?,?,0,NULL,NULL)",
+                    db.execute("INSERT OR REPLACE INTO learner_rounds VALUES (?,?,?,?,0,NULL,NULL,NULL)",
                                (r["ticker"], self.group, r["series"], r["close_ts"]))
                     continue
                 y = 1 if rows[0]["result"] == "yes" else 0
-                raw = learned = 0.0
+                raw = learned = base = 0.0
                 for s in rows:
                     mid = (s["yes_bid"] + s["yes_ask"]) / 2
                     raw += (s["p"] - y) ** 2
+                    base += (s["p"] - y) ** 2 if self.prior == PRIOR else (apply(self.prior, s["p"], mid) - y) ** 2
                     learned += (apply(params, s["p"], mid) - y) ** 2   # scored BEFORE learning it
                 n = len(rows)
-                db.execute("INSERT OR REPLACE INTO learner_rounds VALUES (?,?,?,?,?,?,?)",
-                           (r["ticker"], self.group, r["series"], r["close_ts"], n, raw / n, learned / n))
+                db.execute("INSERT OR REPLACE INTO learner_rounds VALUES (?,?,?,?,?,?,?,?)",
+                           (r["ticker"], self.group, r["series"], r["close_ts"], n, raw / n, learned / n,
+                            base / n))
                 step = max(1, n // POINTS_PER_ROUND)
                 sample = rows[::step][:POINTS_PER_ROUND]
                 db.executemany("INSERT INTO learner_points VALUES (?,?,?,?,?,?,?)",
@@ -252,14 +312,14 @@ class Learner:
         rows = db.execute("SELECT close_ts, p, mid, y, w FROM learner_points WHERE grp=? "
                           "ORDER BY close_ts DESC LIMIT ?", (self.group, MAX_POINTS)).fetchall()
         if not rows:
-            return PRIOR
+            return self.prior
         latest = rows[0]["close_ts"]
         pts = []
         for r in rows:
             decay = 0.5 ** ((latest - r["close_ts"]) / HALF_LIFE_S)
             _, x1, x2 = features(r["p"], r["mid"])
             pts.append((x1, x2, r["y"], r["w"] * decay))
-        params = fit(pts, start=start)
+        params = fit(pts, start=start, prior=self.prior)
         rounds = db.execute("SELECT COUNT(*) FROM learner_rounds WHERE grp=? AND n>0",
                             (self.group,)).fetchone()[0]
         db.execute("INSERT OR REPLACE INTO learner_state VALUES (?,?,?,?,?,?)",
@@ -274,18 +334,20 @@ class Learner:
         r = db.execute("SELECT a, b, c, rounds, updated FROM learner_state WHERE grp=?",
                        (self.group,)).fetchone()
         if not r:
-            return PRIOR, 0, None
+            return self.prior, 0, None
         return (r["a"], r["b"], r["c"]), r["rounds"], r["updated"]
 
     def _reload(self, db: sqlite3.Connection) -> None:
         params, rounds, updated = self._state(db)
-        ev = db.execute("SELECT close_ts, learned - raw AS d FROM learner_rounds WHERE grp=? AND n>0 "
-                        "ORDER BY close_ts DESC LIMIT ?", (self.group, EVIDENCE_ROUNDS)).fetchall()
-        raw = db.execute("SELECT AVG(raw), AVG(learned) FROM (SELECT raw, learned FROM learner_rounds "
-                         "WHERE grp=? AND n>0 ORDER BY close_ts DESC LIMIT ?)",
+        # Rounds from before v1.6 have no base yet: until _sync_prior fills it, they count against the raw model.
+        ev = db.execute("SELECT close_ts, learned - COALESCE(base, raw) AS d FROM learner_rounds WHERE grp=? "
+                        "AND n>0 ORDER BY close_ts DESC LIMIT ?", (self.group, EVIDENCE_ROUNDS)).fetchall()
+        raw = db.execute("SELECT AVG(COALESCE(base, raw)), AVG(learned) FROM (SELECT raw, base, learned "
+                         "FROM learner_rounds WHERE grp=? AND n>0 ORDER BY close_ts DESC LIMIT ?)",
                          (self.group, EVIDENCE_ROUNDS)).fetchone()
         diff, se = _clustered([(r["close_ts"], r["d"]) for r in ev])
-        proven = (len(ev) >= MIN_ROUNDS and diff is not None and se is not None
+        synced = self._stored_prior(db) in (None, self._prior_key()) if ev else True
+        proven = (synced and len(ev) >= MIN_ROUNDS and diff is not None and se is not None
                   and diff + 1.96 * se < 0)
         self.params, self.active = params, proven
         gain = (-diff / raw[0]) if diff is not None and raw[0] else None
@@ -293,9 +355,10 @@ class Learner:
             "rounds": len(ev), "total_rounds": rounds, "min": MIN_ROUNDS, "active": proven,
             "diff": diff, "se": se, "gain": gain, "raw": raw[0], "learned": raw[1],
             "params": {"a": params[0], "b": params[1], "c": params[2]}, "updated": updated,
+            "base_name": "the raw model" if self.prior == PRIOR else "the model blended with the market price",
         }
 
 
-def update_all(db_path: str, max_seconds: float = 60.0) -> int:
+def update_all(db_path: str, max_seconds: float = 60.0, prior=PRIOR) -> int:
     """Learn from new rounds in every group (used by the app while the bot is stopped)."""
-    return sum(Learner(db_path, g).update(max_seconds) for g in GROUPS)
+    return sum(Learner(db_path, g, prior).update(max_seconds) for g in GROUPS)

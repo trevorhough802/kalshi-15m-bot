@@ -405,3 +405,71 @@ Note: this run's data window ends at run time (`load(30)`), not 2026-12-14 00:00
    Brier 0.10915 → 0.10898, LL 0.33239 → 0.33157.
 2. Pin the harness end date (e.g. `--end 2026-12-14`) so runs are comparable across entries.
 3. Refit the blend weights on live `bot.db` snapshots once ~1,000 rounds exist.
+
+---
+
+## 2026-12-14 22:00: self-learner starts from the market blend and must beat it (ADOPTED)
+
+This branch builds on the unmerged 19:00 branch (which carries every earlier run). All 123 tests pass.
+This is idea #1 from 19:00, now in the bot itself.
+
+**Change.** In `learner.py`, the correction `sigmoid(a + b·logit(model) + c·logit(mid))` now starts at the
+static market blend (`prior = (0, market_blend_model, market_blend_mid)`), and its ridge pulls towards it.
+It's switched on only when it beats **the blend** on unseen rounds (95%, clustered by window). Before, it was
+judged against the raw model, so it could switch on while being worse than the blend the bot would otherwise use.
+- New `Config.learner_prior_blend = True` (`learner.prior_for(cfg)`). `False` = v1.5.0 behaviour.
+- `learner_rounds` gets a `base` column (the score of the prior on that round), and there's a new
+  `learner_meta` table that stores which prior the bases belong to. Existing v1.5.0 databases are upgraded
+  automatically. On the first update after the upgrade, or after any later change of blend weights, every
+  round's base is recomputed from the snapshots, and the fit restarts from the new prior. Until that is done,
+  the learner can't switch on. Old `learned` scores are kept, because they are still honest out-of-sample scores.
+- App page and log messages now say "the model blended with the market price" instead of "the raw model".
+- Harness: `--end YYYY-MM-DD` pins the data window (idea #2 from 19:00). `--learner` now prints the blend alone, the
+  v1.5 learner, the new learner, and both learners always on.
+
+**Held-out (30 days to 2026-12-14 00:00 UTC, `--days 30 --end 2026-12-14 --learner`; 13,680 evaluations),
+as live (gated, falling back to the blend):**
+
+| | v1.5 learner (prior raw, vs raw) | new (prior blend, vs blend) | blend alone, for reference |
+|---|---|---|---|
+| Brier | 0.10734 | **0.10718** | 0.10715 |
+| Log loss | 0.32739 | **0.32666** | 0.32665 |
+| ECE | 0.0109 | **0.0092** | 0.0086 |
+| 600 s left: Brier / LL / ECE | 0.19798 / 0.57971 / 0.016 | **0.19779 / 0.57910 / 0.015** | 0.19771 / 0.57866 / 0.013 |
+| 300 s left | 0.13277 / 0.40717 / 0.026 | **0.13259 / 0.40649 / 0.024** | 0.13255 / 0.40655 / 0.025 |
+| 120 s left | 0.06958 / 0.22495 / 0.013 | **0.06940 / 0.22370 / 0.012** | 0.06937 / 0.22382 / 0.012 |
+| 60 s left | 0.02902 / 0.09772 / 0.010 | **0.02894 / 0.09737 / 0.009** | 0.02896 / 0.09755 / 0.009 |
+| BTC Brier / LL | .10718 / .32842 | .10711 / .32815 | |
+| ETH | .10227 / .31296 | .10218 / .31247 | |
+| SOL | .11000 / .33799 | .10976 / .33645 | |
+| XRP | .10989 / .33019 | .10967 / .32958 | |
+
+- Every time bucket and every coin improves on both Brier and LL, and calibration error falls in every bucket.
+- Bootstrap over 15-minute windows (2,000 resamples): Brier −0.00016 (95% CI −0.00031 … +0.0000002), improved in
+  97% of resamples; LL −0.00072 (CI −0.00141 … −0.00009), improved in 99%. It holds in both halves of the held-out
+  period (Brier −0.00004 / −0.00027).
+- Nothing was tuned: the prior is the 18:00 training-split fit, and the learner's settings are unchanged.
+- Versus the blend alone, it's a wash. The gain comes from the learner no longer switching on when it's *worse* than
+  the blend. Switching the gate off ("always on") is worse for both priors (0.10755 / 0.10747), so the gate matters.
+- **Your own paper data** (`bot.db`, 192 rounds, replayed on a copy; the original wasn't touched): out-of-sample
+  learner score 0.16464 (v1.5) → 0.16365 (new), against a blend of 0.16293 and a raw model of 0.16349. Both
+  learners stay off, which is correct. The upgrade path (rescoring an existing database) worked on the copy.
+
+**What this means for trading.** Usually nothing visible. The bot keeps using the blend unless the learner clearly
+beats it. Bet sizes, limits, Kelly fraction and `min_edge` are unchanged. The bot might take slightly different trades,
+because it no longer swaps the blend for a worse correction. On the app's Self-learning card, the learner's "% more
+accurate" now compares against the blend, so the numbers can look smaller than before.
+
+**Observation.** In the walk-forward fit with the blend prior, the learner pushed `b` (the model's weight) to its
+lower bound of 0.2, with c ≈ 0.94. The no-key model may deserve even less weight with 5–10 minutes left.
+Your live data shows a lean towards DOWN (a ≈ −0.25 to −0.28 over 192 rounds; not significant yet).
+
+**Next ideas, ranked**
+1. **Horizon-dependent blend weights** (fitted on training only): the market dominates at 600 s, and the model matters
+   more at 60 s. Try `w_mid(τ)` with a √(τ/900) interaction, or two weight pairs (τ > 120 s / ≤ 120 s). The learner
+   hitting b = 0.2 suggests the single pair is a compromise.
+2. **A faster-adapting feed gap** (EW mean, half-life ~50 rounds, instead of a flat 100-round mean). The gap drifted
+   −1.5 → 0 bps during the month. Tune on training only.
+3. **Refit the blend on live `bot.db` snapshots** once there are ~1,000 rounds. The live model includes the 5-second vol
+   and fresh ticks, so it may deserve more weight than the no-key backtest model. With this change, the learner will do
+   that automatically, and safely, if it's true.

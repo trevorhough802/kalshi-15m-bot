@@ -468,6 +468,7 @@ def grid(train: list[Row], bars: dict, base: Params, field_name: str, values) ->
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--days", type=int, default=10)
+    ap.add_argument("--end", help="last day of data, YYYY-MM-DD (UTC midnight; default: now) - pin it to compare runs")
     ap.add_argument("--coins", nargs="*")
     ap.add_argument("--variant", default="current", choices=sorted(VARIANTS))
     ap.add_argument("--no-quotes", action="store_true", help="skip Kalshi market prices")
@@ -476,7 +477,8 @@ def main(argv=None) -> None:
     ap.add_argument("--grid", action="store_true", help="tune tail_df / vol_multiplier on the training split")
     a = ap.parse_args(argv)
 
-    rows, bars = load(a.days, coins=a.coins, with_quotes=not a.no_quotes)
+    end_ts = iso_ts(a.end + "T00:00:00Z") if a.end else None
+    rows, bars = load(a.days, end_ts=end_ts, coins=a.coins, with_quotes=not a.no_quotes)
     train, test = split(rows)
     print(f"rows: {len(rows)}  train {len(train)}  held-out {len(test)}")
     if a.grid:
@@ -493,13 +495,19 @@ def main(argv=None) -> None:
     if a.learner:
         allr = sorted(rows, key=lambda r: (r.close_ts, r.series, -r.tau))
         raw = [predict(r, bars, p) for r in allr]
-        for always in (False, True):
-            ps, info = simulate_learner(allr, raw, always_on=always,
-                                        fallback=lambda r, x: blended(r, x, p))
-            cut = test[0].close_ts if test else 0
-            ix = [k for k, r in enumerate(allr) if r.close_ts >= cut]
-            tag = "always on" if always else "gated, as live"
-            print(report(f"{a.variant} + self-learner ({tag}), held-out", score([allr[k] for k in ix], [ps[k] for k in ix])))
+        cut = test[0].close_ts if test else 0
+        ix = [k for k, r in enumerate(allr) if r.close_ts >= cut]
+        fb = lambda r, x: blended(r, x, p)
+        print(report(f"{a.variant} without the self-learner, held-out",
+                     score([allr[k] for k in ix], [fb(allr[k], raw[k]) for k in ix])))
+        blend_prior = (0.0, p.market_blend_model, p.market_blend_mid)
+        runs = (("v1.5 learner: prior raw, judged vs raw, gated", learner.PRIOR, False, False),
+                ("learner: prior blend, judged vs blend, gated (learner_prior_blend)", blend_prior, True, False),
+                ("learner always on, prior raw", learner.PRIOR, False, True),
+                ("learner always on, prior blend", blend_prior, True, True))
+        for tag, prior, judge, always in runs:
+            ps, info = simulate_learner(allr, raw, always_on=always, fallback=fb, prior=prior, judge_vs_fallback=judge)
+            print(report(f"{a.variant} + {tag}, held-out", score([allr[k] for k in ix], [ps[k] for k in ix])))
             print(f"   learner: {info}")
         return
     for name, part in (("train", train), ("held-out", test)):

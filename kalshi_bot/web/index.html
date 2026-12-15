@@ -1089,6 +1089,7 @@ function renderLearning(L){
   if (!L) { chip.innerHTML = ""; body.innerHTML = `<div class="lt"><p>Starting up...</p></div>`; return; }
   const pct = L.gain != null ? (L.gain * 100) : null, R = L.rounds || 0;
   const ci = L.se != null && L.raw ? 196 * L.se / L.raw : null;
+  const base = L.base_name || "the raw model";
   const ago = L.updated ? Math.max(0, Math.round((Date.now() / 1000 - L.updated) / 60)) : null;
   const when = ago == null ? "" : ` Last learned ${ago < 1 ? "just now" : ago < 90 ? ago + " min ago" : Math.round(ago / 60) + " h ago"}.`;
   let k, lbl, text;
@@ -1097,13 +1098,13 @@ function renderLearning(L){
     text = "Turned off in Settings. The bot uses its price model as is. It still learns in the background, so you can see whether turning it on would help.";
   } else if (L.active) {
     k = "good"; lbl = "In use";
-    text = `On rounds it hadn't seen yet, the corrected estimates were ${pct.toFixed(1)}% more accurate than the raw model, too much to be luck (95% confidence). The bot uses them now. If that stops being true, it switches itself back off.`;
+    text = `On rounds it hadn't seen yet, the corrected estimates were ${pct.toFixed(1)}% more accurate than ${base}, too much to be luck (95% confidence). The bot uses them now. If that stops being true, it switches itself back off.`;
   } else if (R < L.min) {
     k = "wait"; lbl = "Learning";
-    text = `Tested on ${R} of the ${L.min} unseen rounds it needs before it may be used. Until it proves itself, the bot uses the raw model.`;
+    text = `Tested on ${R} of the ${L.min} unseen rounds it needs before it may be used. Until it proves itself, the bot uses ${base}.`;
   } else {
     k = "wait"; lbl = "Not used yet";
-    text = `On the latest ${R} unseen rounds it was ${pct == null ? "about as accurate as" : pct >= 0 ? pct.toFixed(1) + "% more accurate than" : (-pct).toFixed(1) + "% less accurate than"} the raw model, which isn't clearly better, so the bot keeps using the raw model. It keeps learning and tests itself on every new round.`;
+    text = `On the latest ${R} unseen rounds it was ${pct == null ? "about as accurate as" : pct >= 0 ? pct.toFixed(1) + "% more accurate than" : (-pct).toFixed(1) + "% less accurate than"} ${base}, which isn't clearly better, so the bot keeps using ${base}. It keeps learning and tests itself on every new round.`;
   }
   chip.innerHTML = `<span class="verdict-chip ${k}">${lbl}</span>`;
   body.innerHTML = `<div class="lt"><p style="margin:0">${text}${when}</p></div>` +

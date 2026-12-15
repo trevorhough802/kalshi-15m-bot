@@ -119,12 +119,15 @@ While the app runs, `kalshi_bot/learner.py` fits a 3-number correction on top of
 (recent rounds weigh more; 7-day half-life). It is refitted within seconds of every result.
 
 Each finished round is first scored with the correction as it was *before* that result was known,
-then added to the training data, so the evidence is out-of-sample. The bot only uses the corrected
-probability once, over the latest 400 such rounds (at least 50), it beats the raw model with 95%
-confidence (clustered by 15-minute window); otherwise, or if it stops beating the raw model, the
+then added to the training data, so the evidence is out-of-sample. When the learner isn't in use, the
 bot uses a fixed blend of the model with the market mid, fitted on 30 days of public history
 (`market_blend_model = 0.22`, `market_blend_mid = 0.79`; set them to 1.0 and 0.0 for the raw
-model). Turn the learner off in Settings (`self_learn`); the fixed blend then always applies. Practice and Real Money learn
+model). The correction starts from that blend (its ridge pulls towards it), and the bot only uses it
+once, over the latest 400 such rounds (at least 50), it beats the blend with 95% confidence
+(clustered by 15-minute window); if it stops beating the blend, the bot goes back to the blend.
+`learner_prior_blend = False` restores the v1.5.0 behaviour (start from, and beat, the raw model).
+When the blend weights change, every learned round is rescored against the new blend before the
+learner may switch on. Turn the learner off in Settings (`self_learn`); the fixed blend then always applies. Practice and Real Money learn
 together; Demo learns separately. Snapshots store both `p_raw` (model) and `p_model` (used).
 
 ## Early exits
