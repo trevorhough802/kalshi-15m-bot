@@ -377,6 +377,32 @@ def evaluate(rows: list[Row], bars: dict, p: Params) -> dict:
     return score(rows, [blended(r, predict(r, bars, p), p) for r in rows])
 
 
+def fit_blend(rows: list[Row], raw: list[float], iters: int = 50) -> tuple[float, float]:
+    """Least-log-loss static market blend (w_model, w_mid) on the quoted rows, in the exact form
+    of model.market_blend (no intercept, same logit clipping). Newton steps, numpy."""
+    import numpy as np
+    pick = [(k, r) for k, r in enumerate(rows) if r.mid is not None]
+    if not pick:
+        return 1.0, 0.0
+
+    def lg(x: float, lo: float) -> float:
+        x = min(max(x, lo), 1 - lo)
+        return math.log(x / (1 - x))
+
+    X = np.array([[lg(raw[k], 1e-4), lg(r.mid, 0.01)] for k, r in pick])
+    y = np.array([r.y for _, r in pick], dtype=float)
+    th = np.array([0.5, 0.5])
+    for _ in range(iters):
+        p = 1.0 / (1.0 + np.exp(-(X @ th)))
+        g = X.T @ (p - y)
+        h = (X * (p * (1 - p))[:, None]).T @ X + 1e-9 * np.eye(2)
+        step = np.linalg.solve(h, g)
+        th = th - step
+        if np.max(np.abs(step)) < 1e-9:
+            break
+    return float(th[0]), float(th[1])
+
+
 # ------------------------------------------------------------------ self-learner, walk-forward
 def _fit_np(x1, x2, y, w, start, ridge, prior=learner.PRIOR):
     """learner.fit, vectorised with numpy (same Newton steps, ridge and bounds)."""
@@ -508,6 +534,9 @@ def main(argv=None) -> None:
     ap.add_argument("--grid", action="store_true", help="tune tail_df / vol_multiplier on the training split")
     ap.add_argument("--compare", nargs="*", choices=sorted(VARIANTS),
                     help="with --since: score these variants side by side (default: --variant)")
+    ap.add_argument("--refit-blend", nargs="*", choices=sorted(VARIANTS), metavar="VARIANT",
+                    help="refit the static market blend on the training split for each variant, then score "
+                         "the held-out split with those weights (default: --variant)")
     ap.add_argument("--since", help="forward test: score only rounds closing on/after YYYY-MM-DD (UTC), all of them "
                                     "out-of-sample (use when every parameter was fitted on data before that date)")
     a = ap.parse_args(argv)
@@ -522,6 +551,15 @@ def main(argv=None) -> None:
         return
     train, test = split(rows)
     print(f"rows: {len(rows)}  train {len(train)}  held-out {len(test)}")
+    if a.refit_blend is not None:
+        for name in a.refit_blend or [a.variant]:
+            p0 = VARIANTS[name]
+            wm, wx = fit_blend(train, [predict(r, bars, p0) for r in train])
+            p1 = replace(p0, market_blend_model=round(wm, 3), market_blend_mid=round(wx, 3))
+            print(f"{name}: blend refit on training  w_model {wm:.4f}  w_mid {wx:.4f} "
+                  f"(was {p0.market_blend_model} / {p0.market_blend_mid})")
+            print(report_with_market(f"{name} + refit blend, held-out", test, bars, p1))
+        return
     if a.grid:
         base = VARIANTS[a.variant]
         for name, vals in (("tail_df", (0.0, 3.0, 4.0, 5.0, 6.0, 8.0, 12.0)),

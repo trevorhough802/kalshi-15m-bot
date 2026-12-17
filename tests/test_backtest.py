@@ -408,3 +408,39 @@ class ForwardTest(unittest.TestCase):
         self.assertNotIn("held-out", text)
         expected = bt.evaluate(rows, bars, bt.VARIANTS["noblend"])["brier"]
         self.assertIn(f"noblend model, forward: n=20  Brier {expected:.5f}", text)
+
+
+class FitBlend(unittest.TestCase):
+    def _rows(self, wm, wx, n=4000):
+        import random
+        rng = random.Random(7)
+        rows, raw = [], []
+        for k in range(n):
+            zm, zx = rng.gauss(0, 1.5), rng.gauss(0, 1.5)
+            q = 1 / (1 + math.exp(-(wm * zm + wx * zx)))
+            p, mid = 1 / (1 + math.exp(-zm)), 1 / (1 + math.exp(-zx))
+            rows.append(bt.Row("KXBTC15M", f"T{k}", k, 60, 1.0, 1.0, 0, int(rng.random() < q), mid))
+            raw.append(p)
+        return rows, raw
+
+    def test_recovers_known_weights(self):
+        rows, raw = self._rows(0.3, 0.8)
+        wm, wx = bt.fit_blend(rows, raw)
+        self.assertAlmostEqual(wm, 0.3, delta=0.1)
+        self.assertAlmostEqual(wx, 0.8, delta=0.1)
+
+    def test_skips_unquoted_rows_and_empty(self):
+        rows, raw = self._rows(0.3, 0.8, n=500)
+        base = bt.fit_blend(rows, raw)
+        extra = [bt.Row("KXBTC15M", "U", 0, 60, 1.0, 1.0, 0, 1, None)] * 50
+        self.assertEqual(bt.fit_blend(rows + extra, raw + [0.99] * 50), base)
+        self.assertEqual(bt.fit_blend(extra, [0.5] * 50), (1.0, 0.0))
+
+    def test_fitted_weights_reproduce_blend_form(self):
+        rows, raw = self._rows(0.3, 0.8, n=500)
+        wm, wx = bt.fit_blend(rows, raw)
+        p = bt.Params(market_blend_model=wm, market_blend_mid=wx)
+        ps = [bt.blended(r, x, p) for r, x in zip(rows, raw)]
+        worse = bt.Params(market_blend_model=wm + 0.2, market_blend_mid=wx - 0.2)
+        ys = [r.y for r in rows]
+        self.assertLess(bt.logloss(ps, ys), bt.logloss([bt.blended(r, x, worse) for r, x in zip(rows, raw)], ys))

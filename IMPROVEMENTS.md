@@ -669,3 +669,55 @@ Dec 14, so nothing to refit on.
 3. **Paper-trade to grow `bot.db`.** Every remaining question (live 5-second vol, learner, blend on the live model) needs
    live snapshots, and there have been none since Dec 14. That's for you to start; at ~96 rounds a day, ~1,000 rounds
    takes about 9 days.
+
+---
+
+## 2026-12-17 00:00: refit the market blend together with candle-range volatility (NOT ADOPTED; model unchanged)
+
+This branch builds on the unmerged 2026-12-16 23:00 branch. All 134 tests pass (3 new). The baseline reproduced exactly:
+held-out Brier 0.10715, LL 0.32665, ECE 0.0086 (`--days 30 --end 2026-12-14 --variant current`).
+
+**Idea** (queued idea #2 from 23:00). `range50` was judged with blend weights (0.22 / 0.79) fitted for the close-only model.
+New harness option `--refit-blend VARIANT ...` refits the static blend (`fit_blend`: least log loss, exact
+`model.market_blend` form, no intercept) on the training split for each variant, then scores the held-out split with those
+weights. The refit of `current` gives 0.218 / 0.790, which reproduces the shipped 0.22 / 0.79 and checks the fitter.
+
+**Training, 5-fold time-blocked CV (blend refit in each fold; held-out not used)**: completely flat.
+`vol_range_weight` 0 / .25 / .5 / .75 / 1 → CV Brier 0.10369 at all five, LL 0.31766 → 0.31768 (w 0 best).
+As the range share grows, the blend gives the model *less* weight (0.218 → 0.200), so the blend absorbs the model-alone gain.
+
+**Held-out, scored once, before (current, shipped blend) → after (range50 + its refit blend 0.213 / 0.790):**
+
+| | before | after |
+|---|---|---|
+| Brier | 0.10715 | 0.10713 |
+| Log loss | 0.32665 | 0.32654 |
+| ECE | **0.0086** | 0.0089 |
+| 600 s: Brier / LL / ECE | 0.19771 / 0.57866 / 0.0128 | 0.19764 / 0.57831 / 0.0111 |
+| 300 s | 0.13255 / 0.40655 / **0.0254** | 0.13254 / 0.40655 / 0.0257 |
+| 120 s | 0.06937 / 0.22382 / 0.0117 | 0.06937 / 0.22369 / 0.0118 |
+| 60 s | **0.02896 / 0.09755 / 0.0091** | 0.02898 / 0.09760 / 0.0094 |
+| BTC / ETH / SOL / XRP Brier | .10698 / **.10225** / .10979 / .10958 | .10696 / .10228 / .10973 / .10955 |
+
+(`current` with its own refit blend: 0.10715 / 0.32665, identical to shipped.)
+
+**Verdict: not adopted, and `range50` can be dropped from the queue.** Brier and LL both edge down on held-out, but by less
+than noise (0.00002 Brier). Overall calibration and calibration at 300 s and 60 s got slightly worse, ETH got worse, and
+training CV with the blend refit shows no gain at all. The code stays off (`vol_range_weight = 0`).
+
+**Side note from this run.** On held-out rows with a Kalshi quote, the blend is still behind the market alone on log loss
+(0.38312 vs 0.38240), entirely at 600 s and 300 s. This is the same signal as queued idea #1 from 22:00.
+
+**Your own data.** `bot.db` (read-only): still 196 rounds of snapshots and 13 feed-gap records. No paper trading since Dec 14.
+
+**What this means for trading.** No change. Defaults and risk settings are exactly as on the 2026-12-16 23:00 branch.
+
+**Next ideas, ranked**
+1. **Forward re-test after ≥ 1 week of new rounds (from ~2026-12-21)**:
+   `--since 2026-12-14 --compare current noshort`, plus a market-only-at-τ ≥ 300 s variant. Hourly runs before then
+   add almost no new data. Running it sooner would just re-score the same 3 days.
+2. **Per-horizon blend with shrinkage toward the shared weights**: `--refit-blend` per τ bucket, with a ridge toward
+   (0.22, 0.79). It is cheap now that `fit_blend` exists. 23:00 CV said unshrunk per-horizon weights are noise, so only adopt
+   it if CV and forward data agree.
+3. **Paper-trade to grow `bot.db`** (your call). The live-only pieces (5-second vol, learner, live blend) can't be checked
+   until ~1,000 live rounds exist (~9 days at 96 rounds/day).
