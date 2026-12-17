@@ -490,10 +490,20 @@ def main(argv=None) -> None:
     ap.add_argument("--learner", action="store_true",
                     help="also replay the self-learner walk-forward (falls back to the variant's blend)")
     ap.add_argument("--grid", action="store_true", help="tune tail_df / vol_multiplier on the training split")
+    ap.add_argument("--compare", nargs="*", choices=sorted(VARIANTS),
+                    help="with --since: score these variants side by side (default: --variant)")
+    ap.add_argument("--since", help="forward test: score only rounds closing on/after YYYY-MM-DD (UTC), all of them "
+                                    "out-of-sample (use when every parameter was fitted on data before that date)")
     a = ap.parse_args(argv)
 
     end_ts = iso_ts(a.end + "T00:00:00Z") if a.end else None
     rows, bars = load(a.days, end_ts=end_ts, coins=a.coins, with_quotes=not a.no_quotes)
+    if a.since:
+        fresh = forward_rows(rows, iso_ts(a.since + "T00:00:00Z"))
+        print(f"rows: {len(rows)}  forward (closing on/after {a.since}): {len(fresh)}")
+        for name in a.compare or [a.variant]:
+            print(report_with_market(f"{name} model, forward", fresh, bars, VARIANTS[name]))
+        return
     train, test = split(rows)
     print(f"rows: {len(rows)}  train {len(train)}  held-out {len(test)}")
     if a.grid:
@@ -527,14 +537,25 @@ def main(argv=None) -> None:
             print(f"   learner: {info}")
         return
     for name, part in (("train", train), ("held-out", test)):
-        res = evaluate(part, bars, p)
-        quoted = [r for r in part if r.mid is not None]
-        mres = score(quoted, [r.mid for r in quoted]) if quoted else None
-        print(report(f"{a.variant} model, {name}", res, mres))
-        if mres:
-            same = evaluate(quoted, bars, p)
-            print(f"   on the {len(quoted)} rows with a market quote: model Brier {same['brier']:.5f} "
-                  f"LL {same['logloss']:.5f}  vs market Brier {mres['brier']:.5f} LL {mres['logloss']:.5f}")
+        print(report_with_market(f"{a.variant} model, {name}", part, bars, p))
+
+
+def forward_rows(rows: list[Row], since_ts: int) -> list[Row]:
+    """Rows of rounds closing at or after `since_ts`. Earlier rounds still feed the learned feed gap
+    (Series1m keeps the whole history), so the forward rows see the same state the live bot would."""
+    return [r for r in rows if r.close_ts >= since_ts]
+
+
+def report_with_market(name: str, part: list[Row], bars: dict, p: Params) -> str:
+    res = evaluate(part, bars, p)
+    quoted = [r for r in part if r.mid is not None]
+    mres = score(quoted, [r.mid for r in quoted]) if quoted else None
+    out = report(name, res, mres)
+    if mres:
+        same = evaluate(quoted, bars, p)
+        out += (f"\n   on the {len(quoted)} rows with a market quote: model Brier {same['brier']:.5f} "
+                f"LL {same['logloss']:.5f}  vs market Brier {mres['brier']:.5f} LL {mres['logloss']:.5f}")
+    return out
 
 
 if __name__ == "__main__":

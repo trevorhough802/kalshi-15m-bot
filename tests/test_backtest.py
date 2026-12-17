@@ -330,3 +330,37 @@ class LearnerReplay(unittest.TestCase):
         mine = bt._fit_np(a[:, 0], a[:, 1], a[:, 2], a[:, 3], learner.PRIOR, learner.RIDGE)
         for x, y in zip(mine, learner.fit(pts)):
             self.assertAlmostEqual(x, y, places=6)
+
+
+class ForwardTest(unittest.TestCase):
+    """--since: score only rounds after a date, with no train/held-out split."""
+
+    def _data(self):
+        closes = [100.0 + 0.05 * ((k * 7) % 5) for k in range(400)]
+        bars = {"S": bt.Series1m(0, closes)}
+        rows = [bt.Row("S", f"T{k}", 86400 + 900 * k, 300, 100.0, 100.0, 150 + k, k % 2, 0.6 if k % 3 else None)
+                for k in range(20)]
+        return rows, bars
+
+    def test_forward_rows_filter(self):
+        rows, _ = self._data()
+        since = 86400 + 900 * 12
+        fwd = bt.forward_rows(rows, since)
+        self.assertEqual(len(fwd), 8)
+        self.assertTrue(all(r.close_ts >= since for r in fwd))
+
+    def test_main_since_scores_each_variant_on_forward_rows_only(self):
+        import contextlib, io
+        from unittest import mock
+        rows, bars = self._data()
+        since = "1970-01-02"                                  # 86400: every row
+        out = io.StringIO()
+        with mock.patch.object(bt, "load", return_value=(rows, bars)), contextlib.redirect_stdout(out):
+            bt.main(["--since", since, "--compare", "current", "noblend"])
+        text = out.getvalue()
+        self.assertIn("forward (closing on/after 1970-01-02): 20", text)
+        self.assertIn("== current model, forward: n=20", text)
+        self.assertIn("== noblend model, forward: n=20", text)
+        self.assertNotIn("held-out", text)
+        expected = bt.evaluate(rows, bars, bt.VARIANTS["noblend"])["brier"]
+        self.assertIn(f"noblend model, forward: n=20  Brier {expected:.5f}", text)

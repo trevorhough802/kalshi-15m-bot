@@ -537,3 +537,76 @@ model-only near-close rows and the blend's form.
 3. **Kalshi microprice instead of the mid** in the blend (weight the bid and ask by their sizes, or use the last trade).
    This needs order book depth history, which the public candlesticks don't have. First check whether the `trades`
    endpoint gives enough coverage at 5–10 minutes left.
+
+---
+
+## 2026-12-16 22:00: forward test on unseen rounds + four ideas rejected on training (model NOT changed)
+
+This branch builds on the unmerged 2026-12-14 23:00 branch (which carries every earlier run). All 127 tests pass.
+The baseline reproduced exactly: held-out Brier 0.10715, LL 0.32665, ECE 0.0086
+(`--days 30 --end 2026-12-14 --variant current`).
+
+**1. Four model ideas, all rejected on the training split (held-out not used).**
+- **Smaller feed-noise term near the close** (idea #1 from 23:00). Joint grid `basis_bps` {0 … 3} × `vol_multiplier_short`
+  {0.8 … 1.0} on rows with ≤ 120 s left: Brier 0.04885 (current 2.0 / 0.85) vs best 0.04883; LL 0.15976 → 0.15966 at
+  `basis_bps` 0. That's ≤ 0.0001, noise. Also, the Coinbase-vs-settlement gap's spread on training is 2.1–2.5 bps per coin,
+  so 2.0 is about right; live, the learned sd replaces it after ~10 rounds anyway. Not implemented.
+- **EWMA half-life** (`ewma_lambda` {0.85, 0.9, 0.94, 0.97, 0.98, 0.99} × lookback {90, 240}): flat. Best overall Brier
+  0.10360 (λ 0.98) vs 0.10362 now; near-close LL is best at 0.94/0.9. Keep 0.94.
+- **Time-of-day volatility seasonality.** Volatility clearly varies by hour (13–15 UTC runs ~2–2.5× the daily mean, 8–11 UTC
+  ~0.5×), but the EWMA already tracks it. A seasonal forecast factor (fitted on one half of training, scored on the
+  other, both ways) didn't help in either direction: Brier 0.10345 → 0.10345 and 0.10378 → 0.10382–0.10401. Rejected.
+- **Using more of Kalshi's book in the blend** (idea #3 from 23:00, as far as public data allows). The 1-minute candlesticks
+  include the last trade price, so I tried adding it to the blend, using it instead of the mid, and letting the weights depend
+  on the bid-ask spread. 5-fold time-blocked cross-validation on the 27,448 quoted training rows, as LL:
+  current blend 0.36918; + last trade 0.36919; last trade instead of the mid 0.36946; spread-dependent weights 0.36897–0.36912
+  (Brier −0.00003). That's too small to be worth an extra setting. Order-book sizes (for a real microprice) aren't in the
+  public history.
+
+**2. Forward test: the model on rounds that nobody has tuned on (new harness option).**
+Every setting so far was fitted on data to 2026-12-14 00:00 UTC. New `--since YYYY-MM-DD`: score only rounds closing on or
+after that date, all of them out-of-sample, with no train/held-out split. Earlier rounds still feed the learned feed gap.
+`--compare` scores several variants side by side. Command:
+`python -m tools.backtest --days 33 --end 2026-12-17 --since 2026-12-14 --compare current noblend noshort v1.4.2`
+(3 new days: 1,156 rounds, 4,624 evaluations).
+
+| forward, 2026-12-14 → 12-17 | Brier | LL | ECE |
+|---|---|---|---|
+| **current (blend + near-close vol 0.85)** | **0.09872** | 0.30590 | 0.0167 |
+| without the market blend (`noblend`) | 0.10026 | 0.31255 | 0.0169 |
+| without the near-close vol scale (`noshort`) | 0.09872 | **0.30582** | 0.0167 |
+| 1.15 vol and normal tails, with the blend (`v1.4.2`) | 0.09880 | 0.30623 | 0.0185 |
+
+| current, by time left | Brier / LL / ECE | market alone (Brier / LL) |
+|---|---|---|
+| 600 s | 0.17633 / 0.52572 / 0.034 | 0.17629 / 0.52552 |
+| 300 s | 0.12196 / 0.37958 / 0.034 | 0.12184 / 0.37826 |
+| 120 s | 0.06343 / 0.21115 / 0.024 | 0.07242 / 0.23597 (quoted rows only) |
+| 60 s | 0.03316 / 0.10714 / 0.012 | 0.06415 / 0.20530 (quoted rows only) |
+
+Per coin, current Brier: BTC .09833, ETH .08796, SOL .11058, XRP .09801.
+
+- **The market blend holds up on new data.** It improved Brier by 0.0015 and LL by 0.0067, about the same as on the held-out
+  period. It helped 3 of 4 coins on Brier (BTC slightly worse: .09750 → .09833, LL .30215 → .30405) and every time bucket.
+- **The Dec-14 volatility recalibration (1.15 → 1.0, t-tails) holds:** LL 0.30623 → 0.30590, ECE 0.0185 → 0.0167.
+- **The near-close vol scale (0.85) was neutral on new data:** Brier equal, LL +0.00008, and calibration at 120 s
+  slightly worse (0.021 → 0.024). That's within noise for 3 days, so it stays on. If it keeps coming out neutral, it's a
+  candidate to remove.
+- **With 5–10 minutes left, the blend is still a hair worse than the market alone** (600 s: +0.00004 Brier; 300 s: +0.00012).
+  It was the same on the 30-day held-out. The model adds nothing there that Kalshi's price doesn't already have.
+- Calibration was looser in these 3 days (ECE 0.034 at 5–10 min, for the market as well). Rounds priced around 60–70% went UP
+  only ~61% of the time. It's a short, correlated window, so nothing was refitted on it.
+
+**Your own data.** The `bot.db` in the app's data folder was read in read-only mode. It still has 192 settled rounds of
+snapshots and 13 feed-gap records, the same as on Dec 14, so the bot hasn't paper-traded since. There's nothing new to refit on.
+
+**What this means for trading.** No change. The bot's model and settings are exactly as on the 2026-12-14 23:00 branch.
+
+**Next ideas, ranked**
+1. **Market-only at 5–10 minutes left**, i.e. blend weights (0, 1) when τ ≥ 300 s. The model loses to the market there on
+   held-out (by ~0.0001) and on forward data, but the 23:00 cross-validation on training said per-horizon weights are noise.
+   Re-test with `--since` once a week or more of forward data has accumulated, instead of refitting on training.
+2. **Re-check the near-close vol scale on forward data** (`--compare current noshort`) after ~2 weeks. Remove it if it's
+   still neutral, since fewer parameters is better.
+3. **Refit the blend on live `bot.db` snapshots** once paper trading resumes and ~1,000 rounds exist. The self-learner already
+   does this safely, so this is a check. (The bot needs to be running in paper mode for this to make progress.)
