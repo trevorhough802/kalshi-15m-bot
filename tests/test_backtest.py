@@ -3,7 +3,7 @@ import unittest
 
 from kalshi_bot.model import norm_cdf, prob_yes, std_cdf, student_t_cdf
 from kalshi_bot.config import Config
-from kalshi_bot.spot import blended_sigma, ewma_sigma, long_run_sigma
+from kalshi_bot.spot import PARKINSON_K, VolEstimator, blended_sigma, ewma_sigma, long_run_sigma, minute_variances
 from tools import backtest as bt
 
 
@@ -114,6 +114,50 @@ class LongRunVolBlend(unittest.TestCase):
         p0, p1 = bt.Params(), bt.Params(vol_long_weight=0.3, vol_long_min=240)
         self.assertAlmostEqual(bt.sigma_at(s, 290, p0), blended_sigma(self.closes, floor=0.2 / math.sqrt(bt.SEC_PER_YEAR)))
         self.assertLess(bt.sigma_at(s, 290, p1), bt.sigma_at(s, 290, p0))
+
+
+
+class RangeVol(unittest.TestCase):
+    """Candle high/low (Parkinson) variance mixed into the EWMA, Config.vol_range_weight."""
+
+    def setUp(self):
+        self.closes = [100.0 * math.exp(0.001 * (-1) ** k) for k in range(120)]
+        self.highs = [c * math.exp(0.002) for c in self.closes]     # ln(H/L) = 0.004 every minute
+        self.lows = [c * math.exp(-0.002) for c in self.closes]
+
+    def test_off_by_default_and_without_ranges(self):
+        self.assertEqual(Config.vol_range_weight, 0.0)
+        self.assertEqual(VolEstimator("BTC-USD").range_weight, 0.0)
+        base = ewma_sigma(self.closes)
+        self.assertEqual(ewma_sigma(self.closes, highs=self.highs, lows=self.lows), base)
+        self.assertEqual(ewma_sigma(self.closes, range_weight=0.5), base)            # no highs/lows: ignored
+        self.assertEqual(blended_sigma(self.closes, highs=self.highs, lows=self.lows), blended_sigma(self.closes))
+
+    def test_minute_variances_mix(self):
+        r2, pk = 0.002 ** 2, PARKINSON_K * 0.004 ** 2
+        vs = minute_variances(self.closes[:3], self.highs[:3], self.lows[:3], 0.25)
+        self.assertEqual(len(vs), 2)
+        for v in vs:
+            self.assertAlmostEqual(v, 0.75 * r2 + 0.25 * pk, places=15)
+        # a bad candle (high < low) falls back to the squared return
+        self.assertAlmostEqual(minute_variances([100.0, 101.0], [0, 99.0], [0, 100.0], 1.0)[0],
+                               math.log(1.01) ** 2, places=15)
+
+    def test_full_range_weight_is_parkinson(self):
+        got = ewma_sigma(self.closes, highs=self.highs, lows=self.lows, range_weight=1.0)
+        self.assertAlmostEqual(got, math.sqrt(PARKINSON_K * 0.004 ** 2 / 60.0), places=12)
+
+    def test_backtest_passes_ranges(self):
+        s = bt.Series1m(0, list(self.closes))
+        s.set_ranges({60 * k: h for k, h in enumerate(self.highs)},
+                     {60 * k: lo for k, lo in enumerate(self.lows) if k != 50})   # minute 50: no candle
+        self.assertEqual(s.lows[50], self.closes[50])
+        p0, p1 = bt.Params(), bt.Params(vol_range_weight=0.5)
+        self.assertEqual(bt.sigma_at(s, 119, p0), bt.sigma_at(bt.Series1m(0, list(self.closes)), 119, p0))
+        floor = 0.2 / math.sqrt(bt.SEC_PER_YEAR)
+        self.assertAlmostEqual(bt.sigma_at(s, 119, p1),
+                               blended_sigma(self.closes, floor=floor, highs=s.highs, lows=s.lows, range_weight=0.5))
+        self.assertNotEqual(bt.sigma_at(s, 119, p1), bt.sigma_at(s, 119, p0))
 
 
 class LearnedBasis(unittest.TestCase):

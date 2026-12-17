@@ -107,7 +107,7 @@ def settled_markets(series: str, start_ts: int, end_ts: int) -> list[dict]:
 
 def coinbase_closes(product: str, start_ts: int, end_ts: int, kind: str = "close") -> dict[int, float]:
     """{minute start ts: close} (kind="avg": (open+high+low+close)/4, a proxy for the minute's
-    average price). Chunks of 300 minutes aligned to the clock so the cache is reusable."""
+    average price; kind="high"/"low": the candle's high/low). Chunks of 300 minutes aligned to the clock so the cache is reusable."""
     chunk = 300 * 60
     closes: dict[int, float] = {}
     now = time.time()
@@ -119,7 +119,8 @@ def coinbase_closes(product: str, start_ts: int, end_ts: int, kind: str = "close
                     {"granularity": 60, "start": datetime.fromtimestamp(a, timezone.utc).isoformat(),
                      "end": datetime.fromtimestamp(b, timezone.utc).isoformat()}, key)
         for c in rows:   # [time, low, high, open, close, volume]
-            closes[int(c[0])] = float(c[4]) if kind == "close" else sum(map(float, c[1:5])) / 4
+            col = {"close": 4, "high": 2, "low": 1}.get(kind)
+            closes[int(c[0])] = float(c[col]) if col is not None else sum(map(float, c[1:5])) / 4
         t += chunk
     return closes
 
@@ -154,6 +155,13 @@ class Series1m:
     gaps_ts: list[int] = field(default_factory=list)      # settlement times (sorted) ...
     gaps_cum: list[float] = field(default_factory=lambda: [0.0])  # ... and prefix sums of feed gap bps
     _ew: dict = field(default_factory=dict, repr=False)            # cache of exponentially weighted means
+    highs: list[float] | None = None      # candle high/low aligned with closes (a missing minute: its close)
+    lows: list[float] | None = None
+
+    def set_ranges(self, highs: dict[int, float], lows: dict[int, float]) -> None:
+        ts = [self.t0 + 60 * i for i in range(len(self.closes))]
+        self.highs = [highs.get(t, c) for t, c in zip(ts, self.closes)]
+        self.lows = [lows.get(t, c) for t, c in zip(ts, self.closes)]
 
     def set_gaps(self, gaps: list[tuple[int, float]]) -> None:
         """Feed-vs-settlement gaps (close ts, bps) for the learned-basis model, as the bot records them."""
@@ -239,6 +247,8 @@ def load(days: int, end_ts: int | None = None, coins: list[str] | None = None, w
         print(f"{series}: {len(ms)} settled markets", file=sys.stderr)
         bars[series] = s = Series1m.build(coinbase_closes(product, start_ts - 2 * 86400, end_ts))
         avgs = Series1m.build(coinbase_closes(product, start_ts - 2 * 86400, end_ts, "avg"))
+        s.set_ranges(coinbase_closes(product, start_ts - 2 * 86400, end_ts, "high"),
+                     coinbase_closes(product, start_ts - 2 * 86400, end_ts, "low"))
         s.set_gaps(feed_gaps(ms, avgs))
         if with_quotes:
             quotes.update(kalshi_quotes(ms))
@@ -276,6 +286,7 @@ class Params:
     vol_multiplier_short: float = Config.vol_multiplier_short
     vol_long_weight: float = Config.vol_long_weight
     vol_long_min: int = Config.vol_long_min
+    vol_range_weight: float = Config.vol_range_weight   # share of candle-range (Parkinson) variance
     learn_basis: bool = Config.learn_basis      # remove the learned Coinbase-vs-index gap (no-key mode)
     basis_window: int = Config.basis_window
     basis_halflife: float = Config.basis_halflife
@@ -288,8 +299,12 @@ class Params:
 def sigma_at(s: Series1m, i: int, p: Params) -> float:
     floor = p.floor_annual / math.sqrt(SEC_PER_YEAR)
     n = max(p.lookback_min, p.vol_long_min + 1 if p.vol_long_weight > 0 else 0)
-    sig = blended_sigma(s.closes[max(0, i - n + 1): i + 1], p.ewma_lambda, floor, p.lookback_min,
-                        p.vol_long_weight, p.vol_long_min)
+    lo = max(0, i - n + 1)
+    hl = p.vol_range_weight > 0 and s.highs is not None
+    sig = blended_sigma(s.closes[lo: i + 1], p.ewma_lambda, floor, p.lookback_min,
+                        p.vol_long_weight, p.vol_long_min,
+                        highs=s.highs[lo: i + 1] if hl else None, lows=s.lows[lo: i + 1] if hl else None,
+                        range_weight=p.vol_range_weight)
     return sig if sig is not None else floor * 2.5
 
 
@@ -469,6 +484,7 @@ VARIANTS = {
     "noblend": Params(market_blend_model=1.0, market_blend_mid=0.0),   # before 2026-12-14 18:00 (no market blend)
     "blend": Params(market_blend_model=0.22, market_blend_mid=0.79),   # 2026-12-14 18:00 fit (training split)
     "gaphl10": Params(basis_halflife=10.0),               # 2026-12-14 23:00 test: faster feed gap (not adopted)
+    "range50": Params(vol_range_weight=0.5),              # 2026-12-16 23:00 test: half candle-range vol (not adopted)
 }
 
 
@@ -513,7 +529,8 @@ def main(argv=None) -> None:
                            ("vol_multiplier_short", (0.75, 0.8, 0.85, 0.9, 0.95, 1.0)),
                            ("basis_window", (10, 25, 50, 100, 200, 400, 800)),
                            ("basis_prior_n", (0.0, 5.0, 10.0, 25.0, 50.0)),
-                           ("basis_halflife", (0.0, 10.0, 25.0, 50.0, 100.0))):
+                           ("basis_halflife", (0.0, 10.0, 25.0, 50.0, 100.0)),
+                           ("vol_range_weight", (0.0, 0.25, 0.5, 0.75, 1.0))):
             for v, b, ll in grid(train, bars, base, name, vals):
                 print(f"train {name}={v:<5}  Brier {b:.5f}  LL {ll:.5f}")
         return

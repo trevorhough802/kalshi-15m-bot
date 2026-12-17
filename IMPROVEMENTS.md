@@ -610,3 +610,62 @@ snapshots and 13 feed-gap records, the same as on Dec 14, so the bot hasn't pape
    still neutral, since fewer parameters is better.
 3. **Refit the blend on live `bot.db` snapshots** once paper trading resumes and ~1,000 rounds exist. The self-learner already
    does this safely, so this is a check. (The bot needs to be running in paper mode for this to make progress.)
+
+---
+
+## 2026-12-16 23:00: candle-range (Parkinson) volatility (NOT ADOPTED, off by default)
+
+This branch builds on the unmerged 2026-12-16 22:00 branch. All 131 tests pass (4 new). The baseline reproduced exactly:
+held-out Brier 0.10715, LL 0.32665, ECE 0.0086 (`--days 30 --end 2026-12-14 --variant current`).
+
+**Idea** (queued on the very first run, never tested until now). The volatility estimate uses only each 1-minute candle's
+close. A candle's high and low use every trade in the minute, and the Parkinson estimate ln(high/low)² / (4 ln 2) is
+a much less noisy measure of that minute's variance than one squared return. New `Config.vol_range_weight` (0 = off, the
+default): each minute's variance fed to the EWMA becomes (1 − w)·r² + w·Parkinson. The code is shared by the bot
+(`spot.minute_variances` / `ewma_sigma`, `VolEstimator` passes the candles' highs and lows it already downloads) and the
+harness (`Series1m.set_ranges`, from the same cached Coinbase candles, no new downloads). Backtest variant: `--variant range50`.
+
+**Training grid** (w {0, .25, .5, .75, 1} × `vol_multiplier` {0.9 … 1.1}, held-out not used): flat.
+- Blended forecast (what the bot uses): best w = 0 at every vol scale; e.g. at vm 1.0, LL 0.31732 (w 0) → 0.31733 (.25)
+  → 0.31734 (.5) → 0.31739 (1.0).
+- Model alone (no market blend): a tiny gain, LL 0.32197 → 0.32172 (w .75, vm 1.05). The blend gives the model only ~0.22
+  of the weight, so this barely reaches the final forecast.
+
+**Held-out, scored once with a pre-chosen w = 0.5 (vm unchanged), before → after:**
+
+| | before | w = 0.5 |
+|---|---|---|
+| Brier | 0.10715 | **0.10714** |
+| Log loss | 0.32665 | **0.32654** |
+| ECE | 0.0086 | **0.0085** |
+| 600 s left: Brier / LL / ECE | 0.19771 / 0.57866 / 0.0128 | **0.19765 / 0.57836 / 0.0127** |
+| 300 s left | **0.13255 / 0.40655** / 0.0254 | 0.13257 / 0.40660 / **0.0251** |
+| 120 s left | **0.06937** / 0.22382 / 0.0117 | 0.06938 / **0.22371 / 0.0115** |
+| 60 s left | 0.02896 / 0.09755 / 0.0091 | 0.02896 / **0.09748 / 0.0090** |
+| BTC / ETH / SOL / XRP Brier | .10698 / .10225 / .10979 / .10958 | .10696 / .10226 / .10975 / .10959 |
+
+Bootstrap over the 855 held-out 15-minute windows: w = 0.5 better in 75% of resamples on Brier, 94% on LL.
+Forward test (rounds 2026-12-14 → 12-17, nobody tuned on them): Brier 0.09872 → 0.09869, LL 0.30590 → 0.30573, but ECE
+0.0167 → 0.0171 (600 s: 0.034 → 0.037; 300 s: 0.034 → 0.036).
+
+**Verdict: not adopted.** Held-out Brier and LL both technically improved, but the Brier gain (0.00001) is noise, training
+said slightly worse, ETH and XRP got marginally worse, and calibration with 5–10 minutes left loosened on the new days.
+The log-loss gain is the one consistent signal (held-out and forward), so it's worth a re-check on more forward data.
+Also note that live, the bot maxes this candle volatility with 5-second realized volatility, which would dilute the effect
+further. The code stays in place, switched off.
+
+**Your own data.** `bot.db` (read-only): still 196 rounds of snapshots and 13 feed-gap records. No new paper trading since
+Dec 14, so nothing to refit on.
+
+**What this means for trading.** No change. Defaults and risk settings are exactly as on the 2026-12-16 22:00 branch.
+
+**Next ideas, ranked**
+1. **Re-test on a week or more of forward data** (`--since 2026-12-14 --compare current noshort range50`) together with the
+   two earlier forward checks: market-only at 5–10 minutes left, and removing the near-close vol scale. One forward run can
+   settle all three. Adopt `range50` only if forward LL still improves and calibration doesn't loosen.
+2. **Refit the market blend jointly with a model change.** The blend weights (0.22 / 0.79) were fitted with the close-only
+   model; any vol change is judged against weights tuned for the old one. A small 5-fold time-blocked refit on training for
+   `range50` would show whether the model-alone gain (LL −0.00025) survives once the blend adapts.
+3. **Paper-trade to grow `bot.db`.** Every remaining question (live 5-second vol, learner, blend on the live model) needs
+   live snapshots, and there have been none since Dec 14. That's for you to start; at ~96 rounds a day, ~1,000 rounds
+   takes about 9 days.

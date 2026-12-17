@@ -54,6 +54,7 @@ class Config:
     vol_multiplier_short: float = 0.85
     vol_long_weight: float = 0.0           # blend this share of long-run variance into the EWMA vol; 0 = off
     vol_long_min: int = 240                # long-run variance window, minutes (<= 299: one Coinbase call)
+    vol_range_weight: float = 0.0          # mix this share of the candle high/low (Parkinson) variance into the EWMA; 0 = off
     # Static blend with the market mid (two-sided book only), fitted on the oldest 70% of 30 days of
     # public history: p = sigmoid(w_model * logit(p_model) + w_mid * logit(mid)). Held-out Brier
     # 0.10875 -> 0.10715, log loss 0.33275 -> 0.32665 (IMPROVEMENTS.md, 2026-12-14 18:00). Used

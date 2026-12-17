@@ -76,6 +76,7 @@ class Bot:
         self.states = {s: SeriesState(s, p) for s, p in cfg.series.items()}
         for st in self.states.values():
             st.vol.long_weight, st.vol.long_min = cfg.vol_long_weight, cfg.vol_long_min
+            st.vol.range_weight = cfg.vol_range_weight
         self.books: dict[str, OrderBook] = {}
         self.ticker_series: dict[str, str] = {}
         self.ws: KalshiWS | None = None
