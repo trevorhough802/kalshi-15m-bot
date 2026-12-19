@@ -479,3 +479,23 @@ class BlendReversion(unittest.TestCase):
 
     def test_default_off(self):
         self.assertEqual(Config().blend_reversion, 0.0)
+
+
+class ZFeatureTest(unittest.TestCase):
+    def test_fit_blend_z_recovers_weights(self):
+        import random
+
+        rnd = random.Random(1)
+        rows, raw, zs = [], [], []
+        for _ in range(4000):
+            p = rnd.uniform(0.05, 0.95)
+            mid = rnd.uniform(0.05, 0.95)   # independent of p, so the weights are identifiable
+            z = rnd.gauss(0, 1)
+            q = 1 / (1 + math.exp(-(0.4 * bt._lg(p, 1e-4) + 0.7 * bt._lg(mid, 0.01) - 0.2 * z)))
+            rows.append(bt.Row("KXBTC15M", "t", 0, 300, 1.0, 1.0, 0, int(rnd.random() < q), mid))
+            raw.append(p)
+            zs.append(z)
+        a, b, c = bt.fit_blend_z(rows, raw, zs)
+        self.assertAlmostEqual(a, 0.4, delta=0.08)
+        self.assertAlmostEqual(b, 0.7, delta=0.08)
+        self.assertAlmostEqual(c, -0.2, delta=0.08)

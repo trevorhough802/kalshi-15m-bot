@@ -794,3 +794,32 @@ records, last snapshot 2026-12-14 17:01 UTC. No paper trading since then.
    on top of them, so it should be more stable across regimes.
 3. **Paper-trade to grow `bot.db`** (your call). The live-only pieces (5-second vol, learner, live blend) still can't be
    checked until ~1,000 live rounds exist.
+
+---
+
+## 2026-12-19 12:00: 15-minute return as a third blend term (NOT ADOPTED; harness only)
+
+This branch builds on the unmerged 2026-12-19 11:00 branch (main is many runs behind). 139 tests pass (1 new). Baseline reproduced:
+held-out Brier 0.10715, LL 0.32665, ECE 0.0086 (`--days 30 --end 2026-12-14`).
+
+**Idea (queued #2 from 11:00).** Instead of a drift inside the model, fit `sigmoid(a·logit(model) + b·logit(mid) + c·z)` on the training
+split, where z = past-15-minute return / (σ·√900). New harness flag: `--zfeature` (add `--since` for the forward test).
+Fitted on training: a 0.270, b 0.780, **c −0.176** (the market overreacts to the last 15 minutes; same signal as rev50).
+
+| | 2-term blend (current) | 3-term with z |
+|---|---|---|
+| held-out Brier / LL / ECE | 0.10715 / 0.32665 / **0.0086** | **0.10704 / 0.32632** / 0.0096 |
+| held-out 600 s Brier / ECE | 0.19771 / **0.0128** | **0.19708** / 0.0184 |
+| held-out 300 s Brier | **0.13255** | 0.13281 |
+| forward Dec 14-19 Brier / LL / ECE | 0.09729 / 0.30282 / 0.0148 | **0.09723 / 0.30274** / 0.0149 |
+| forward 600 s Brier / LL / ECE | **0.17719 / 0.52800 / 0.026** | 0.17728 / 0.52867 / 0.034 |
+
+**Verdict: not adopted.** Gains are about 0.0001 Brier, calibration is worse at 600 s on both splits and at 300 s held-out. Same
+pattern as rev50: the effect is real on older data and fades on the newest days. No bot code changed; defaults and risk settings unchanged.
+
+**Your own data.** No paper trading since 2026-12-14, so `bot.db` is unchanged.
+
+**Next ideas, ranked**
+1. Forward re-test of `rev50` and `--zfeature` after ≥ 2 weeks of new rounds (from ~2026-12-28). Adopt only if forward Brier, LL and 600 s calibration all improve.
+2. Per-horizon blend with ridge shrinkage toward (0.22, 0.79); adopt only if CV and forward agree.
+3. Paper-trade to grow `bot.db` (your call), so live-only pieces can be checked.

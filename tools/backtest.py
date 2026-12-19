@@ -545,12 +545,18 @@ def main(argv=None) -> None:
     ap.add_argument("--refit-blend", nargs="*", choices=sorted(VARIANTS), metavar="VARIANT",
                     help="refit the static market blend on the training split for each variant, then score "
                          "the held-out split with those weights (default: --variant)")
+    ap.add_argument("--zfeature", action="store_true",
+                    help="fit the blend with a third term, the past-L-minute return in sigma units (train only), "
+                         "and score held-out and forward (--since) against the 2-term blend")
     ap.add_argument("--since", help="forward test: score only rounds closing on/after YYYY-MM-DD (UTC), all of them "
                                     "out-of-sample (use when every parameter was fitted on data before that date)")
     a = ap.parse_args(argv)
 
     end_ts = iso_ts(a.end + "T00:00:00Z") if a.end else None
     rows, bars = load(a.days, end_ts=end_ts, coins=a.coins, with_quotes=not a.no_quotes)
+    if a.zfeature:
+        zfeature_report(rows, bars, VARIANTS[a.variant], iso_ts(a.since + "T00:00:00Z") if a.since else None)
+        return
     if a.since:
         fresh = forward_rows(rows, iso_ts(a.since + "T00:00:00Z"))
         print(f"rows: {len(rows)}  forward (closing on/after {a.since}): {len(fresh)}")
@@ -602,6 +608,63 @@ def main(argv=None) -> None:
         return
     for name, part in (("train", train), ("held-out", test)):
         print(report_with_market(f"{a.variant} model, {name}", part, bars, p))
+
+
+def _lg(x: float, lo: float) -> float:
+    x = min(max(x, lo), 1 - lo)
+    return math.log(x / (1 - x))
+
+
+def z_value(r: Row, bars: dict, p: Params, L: int = 15) -> float:
+    """Past-L-minute log return in units of its own expected std dev (sigma * sqrt(60 L))."""
+    s = bars[r.series]
+    if r.idx < L:
+        return 0.0
+    sig = sigma_at(s, r.idx, p) * p.vol_multiplier
+    return math.log(s.closes[r.idx] / s.closes[r.idx - L]) / (sig * math.sqrt(60.0 * L))
+
+
+def fit_blend_z(rows: list[Row], raw: list[float], zs: list[float], iters: int = 50) -> tuple[float, float, float]:
+    """Least-log-loss blend  sigmoid(a*logit(raw) + b*logit(mid) + c*z)  on the quoted rows."""
+    import numpy as np
+    pick = [k for k, r in enumerate(rows) if r.mid is not None]
+    X = np.array([[_lg(raw[k], 1e-4), _lg(rows[k].mid, 0.01), zs[k]] for k in pick])
+    y = np.array([rows[k].y for k in pick], dtype=float)
+    th = np.array([0.5, 0.5, 0.0])
+    for _ in range(iters):
+        q = 1.0 / (1.0 + np.exp(-(X @ th)))
+        g = X.T @ (q - y)
+        h = (X * (q * (1 - q))[:, None]).T @ X + 1e-9 * np.eye(3)
+        step = np.linalg.solve(h, g)
+        th = th - step
+        if np.max(np.abs(step)) < 1e-9:
+            break
+    return float(th[0]), float(th[1]), float(th[2])
+
+
+def zfeature_report(rows: list[Row], bars: dict, p: Params, since_ts: int | None) -> None:
+    train, test = split(rows)
+    p0 = replace(p, blend_reversion=0.0)
+    ptr = [predict(r, bars, p0) for r in train]
+    a, b, c = fit_blend_z(train, ptr, [z_value(r, bars, p0) for r in train])
+    print(f"3-term blend fitted on training: w_model {a:.4f}  w_mid {b:.4f}  w_z {c:.4f}")
+
+    def run(part: list[Row], tag: str) -> None:
+        raw = [predict(r, bars, p0) for r in part]
+        base = [blended(r, x, p0) for r, x in zip(part, raw)]
+        new = []
+        for r, x in zip(part, raw):
+            if r.mid is None:
+                new.append(x)
+            else:
+                z = a * _lg(x, 1e-4) + b * _lg(r.mid, 0.01) + c * z_value(r, bars, p0)
+                new.append(min(max(1.0 / (1.0 + math.exp(-z)), 0.001), 0.999))
+        print(report(f"2-term blend (current), {tag}", score(part, base)))
+        print(report(f"3-term blend with z, {tag}", score(part, new)))
+
+    run(test, "held-out")
+    if since_ts is not None:
+        run(forward_rows(rows, since_ts), "forward")
 
 
 def forward_rows(rows: list[Row], since_ts: int) -> list[Row]:
