@@ -823,3 +823,23 @@ pattern as rev50: the effect is real on older data and fades on the newest days.
 1. Forward re-test of `rev50` and `--zfeature` after ≥ 2 weeks of new rounds (from ~2026-12-28). Adopt only if forward Brier, LL and 600 s calibration all improve.
 2. Per-horizon blend with ridge shrinkage toward (0.22, 0.79); adopt only if CV and forward agree.
 3. Paper-trade to grow `bot.db` (your call), so live-only pieces can be checked.
+
+---
+
+## 2026-12-19 13:00: faster test suite (software only; model unchanged)
+
+Builds on the unmerged 2026-12-19 12:00 branch (main is many runs behind). No model idea was ready: the last two runs rejected
+every candidate (all gains ~0.0001 Brier and fading on the newest days), and the queued forward re-test needs ≥ 2 weeks of new
+rounds (from ~2026-12-28). No new settled rounds exist since the 12:00 run, so re-running the backtest would repeat the same numbers.
+Held-out metrics are therefore unchanged: Brier 0.10715, LL 0.32665, ECE 0.0086 (`--days 30 --end 2026-12-14`).
+
+**What changed.** `tests/test_learner.py`'s `simulate()` helper committed (and fsynced) once per snapshot, so four learner tests took
+25-30 s each. It now sets `PRAGMA synchronous=OFF` on the test database only. Whole suite: 121 s → 44 s, same 139 tests, all pass.
+No bot code, defaults or risk settings changed.
+
+**Your own data.** `bot.db` unchanged since 2026-12-14 (no paper trading since).
+
+**Next ideas, ranked**
+1. Forward re-test of `rev50` and `--zfeature` after ≥ 2 weeks of new rounds (from ~2026-12-28); adopt only if forward Brier, LL and 600 s calibration all improve.
+2. Per-horizon blend with ridge shrinkage toward (0.22, 0.79); adopt only if CV and forward agree.
+3. Paper-trade to grow `bot.db` (your call) so live-only pieces (5-second vol, learner) can be checked.

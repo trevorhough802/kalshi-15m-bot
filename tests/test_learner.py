@@ -21,6 +21,7 @@ def simulate(db_path, windows, raw_of, mode="paper", seed=1, start=1_700_000_000
     """
     rng = random.Random(seed)
     led = Ledger(db_path)
+    led.db.execute("PRAGMA synchronous=OFF")   # one fsync per snapshot made these tests take minutes
     for w in range(windows):
         close = start + 900 * (w + 1)
         for coin in ("BTC", "ETH", "SOL", "XRP"):
