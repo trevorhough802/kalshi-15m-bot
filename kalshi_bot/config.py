@@ -46,6 +46,7 @@ class Config:
     basis_bps: float = 2.0                 # Coinbase vs. CF RTI tracking noise (no-key mode)
     basis_bps_index: float = 0.3           # residual noise when streaming the CF index itself
     vol_multiplier: float = 1.15           # >1 = more conservative (fatter tails)
+    tail_df: float | None = 4.0            # Student-t degrees of freedom (fat tails); None = normal
     fee_rate: float = 0.07                 # Kalshi quadratic taker fee coefficient
 
     # --- entry rules

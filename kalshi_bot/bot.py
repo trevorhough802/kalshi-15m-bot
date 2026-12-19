@@ -487,7 +487,8 @@ class Bot:
         bias_bps, basis = self.feed_adjustment(st)
         spot_m = spot / (1 + bias_bps * 1e-4)
         realized_m = realized / (1 + bias_bps * 1e-4) if realized is not None else None
-        p_raw = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n)
+        p_raw = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n,
+                         tail_df=cfg.tail_df)
         learn = self.learner.adjust if cfg.self_learn else (lambda x, _b, _a: x)
         p = learn(p_raw, q.yes_bid, q.yes_ask)
         data = {**base, "spot": spot, "p": p}
@@ -512,7 +513,8 @@ class Bot:
         # ---- early exit: sell a held position when the bid beats the model's value of holding
         held_n, held_dir, _ = self.ledger.holding(q.ticker, self.ledger_mode)
         if held_n and cfg.early_exit and tau > cfg.exit_min_tau_s and not (tau <= AVG_WINDOW_S and realized is None):
-            scen = [learn(prob_yes(spot_m, q.strike, tau, sigma * k, realized_m, basis * b, realized_n),
+            scen = [learn(prob_yes(spot_m, q.strike, tau, sigma * k, realized_m, basis * b, realized_n,
+                          tail_df=cfg.tail_df),
                           q.yes_bid, q.yes_ask)
                     for k in (cfg.exit_vol_lo, 1.0, cfg.exit_vol_hi) for b in (1.0, cfg.exit_basis_mult)]
             ex, verdict = evaluate_exit(q, bool(held_dir), p, scen, cfg)
