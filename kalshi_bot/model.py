@@ -105,6 +105,22 @@ def prob_yes(spot: float, strike: float, tau_s: float, sigma_per_s: float,
     return 1.0 - std_cdf((strike - mean) / math.sqrt(var), tail_df)
 
 
+def reversion_spot(spot: float, past_spot: float | None, lookback_s: float, k: float, tau_s: float) -> float:
+    """Spot shifted by a short-horizon drift mu = k * log(spot / past_spot) / lookback_s
+    (k < 0: mean reversion), applied over the time that drives the settlement average
+    (time to the averaging window plus half the part of the window still to come).
+
+    Fed only into the market blend: alone it hurts the model, but Kalshi's price overreacts to
+    the last ~15 minutes of movement, and this lets the blend lean against that. k = 0 is off.
+    """
+    if not k or past_spot is None or past_spot <= 0 or spot <= 0 or lookback_s <= 0:
+        return spot
+    tau = max(tau_s, 0.0)
+    h = max(tau - AVG_WINDOW_S, 0.0) + min(tau, AVG_WINDOW_S) / 2.0
+    mu = k * math.log(spot / past_spot) / lookback_s
+    return spot * math.exp(mu * h)
+
+
 def horizon_vol_scale(tau_s: float, short_mult: float = 1.0,
                       short_tau_s: float = 120.0, long_tau_s: float = 300.0) -> float:
     """Volatility multiplier by time to close, relative to the base vol_multiplier.

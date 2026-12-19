@@ -444,3 +444,38 @@ class FitBlend(unittest.TestCase):
         worse = bt.Params(market_blend_model=wm + 0.2, market_blend_mid=wx - 0.2)
         ys = [r.y for r in rows]
         self.assertLess(bt.logloss(ps, ys), bt.logloss([bt.blended(r, x, worse) for r, x in zip(rows, raw)], ys))
+
+
+class BlendReversion(unittest.TestCase):
+    def test_reversion_spot(self):
+        from kalshi_bot.model import reversion_spot
+        self.assertEqual(reversion_spot(101.0, 100.0, 900.0, 0.0, 600.0), 101.0)     # off
+        self.assertEqual(reversion_spot(101.0, None, 900.0, -0.5, 600.0), 101.0)     # no history
+        up = reversion_spot(101.0, 100.0, 900.0, -0.5, 600.0)
+        self.assertLess(up, 101.0)                                                   # leans against a rise
+        self.assertGreater(reversion_spot(99.0, 100.0, 900.0, -0.5, 600.0), 99.0)    # and against a fall
+        # drift horizon: 540 s to the window + 30 s (half the window)
+        self.assertAlmostEqual(up, 101.0 * math.exp(-0.5 * math.log(1.01) / 900.0 * 570.0))
+        self.assertAlmostEqual(reversion_spot(101.0, 100.0, 900.0, -0.5, 30.0),
+                               101.0 * math.exp(-0.5 * math.log(1.01) / 900.0 * 15.0))
+
+    def test_price_at(self):
+        from kalshi_bot.feeds import SpotState
+        s = SpotState()
+        s.secs.extend([(1000, 1.0), (1010, 2.0), (1100, 3.0)])
+        self.assertEqual(s.price_at(1005), 1.0)
+        self.assertEqual(s.price_at(1010), 2.0)
+        self.assertIsNone(s.price_at(1090))       # last point 80 s old: too stale
+        self.assertIsNone(s.price_at(999))        # before the history
+        self.assertEqual(s.price_at(1200, tol_s=200), 3.0)
+
+    def test_harness_applies_only_with_a_quote(self):
+        s = bt.Series1m(0, [100.0] * 30 + [101.0] * 30)
+        bars = {"KXBTC15M": s}
+        mk = lambda mid: bt.Row("KXBTC15M", "T", 10_000, 600, 100.5, 101.0, 40, 1, mid)
+        on, off = bt.Params(blend_reversion=-0.5, learn_basis=False), bt.Params(blend_reversion=0.0, learn_basis=False)
+        self.assertEqual(bt.predict(mk(None), bars, on), bt.predict(mk(None), bars, off))
+        self.assertLess(bt.predict(mk(0.6), bars, on), bt.predict(mk(0.6), bars, off))
+
+    def test_default_off(self):
+        self.assertEqual(Config().blend_reversion, 0.0)

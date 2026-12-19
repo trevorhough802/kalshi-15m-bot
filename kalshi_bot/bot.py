@@ -17,7 +17,7 @@ from .feeds import CoinbaseWS, KalshiWS, SpotState
 from .guards import jump_z, quiet_reason, realized_sigma
 from .learner import LEDGER_GROUP, Learner, prior_for
 from .ledger import Ledger, utc_day_start
-from .model import AVG_WINDOW_S, horizon_vol_scale, market_blend, prob_yes, taker_fee
+from .model import AVG_WINDOW_S, horizon_vol_scale, market_blend, prob_yes, reversion_spot, taker_fee
 from .spot import VolEstimator
 from .strategy import Exit, Quote, Signal, evaluate, evaluate_exit
 
@@ -492,6 +492,11 @@ class Bot:
         bias_bps, basis = self.feed_adjustment(st)
         spot_m = spot / (1 + bias_bps * 1e-4)
         realized_m = realized / (1 + bias_bps * 1e-4) if realized is not None else None
+        if cfg.blend_reversion and 0 < q.yes_bid <= q.yes_ask < 1:   # only where the market blend applies
+            lookback = 60.0 * cfg.blend_reversion_min
+            past = st.spot.price_at(now - lookback)     # spot.secs keeps 20 minutes
+            if past is not None:
+                spot_m = reversion_spot(spot_m, past / (1 + bias_bps * 1e-4), lookback, cfg.blend_reversion, tau)
         p_raw = prob_yes(spot_m, q.strike, tau, sigma, realized_m, basis, realized_n, cfg.tail_df)
         def blend(x: float, b: float, a: float) -> float:
             return market_blend(x, b, a, cfg.market_blend_model, cfg.market_blend_mid)

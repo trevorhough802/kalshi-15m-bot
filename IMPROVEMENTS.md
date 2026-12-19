@@ -721,3 +721,76 @@ training CV with the blend refit shows no gain at all. The code stays off (`vol_
    it if CV and forward data agree.
 3. **Paper-trade to grow `bot.db`** (your call). The live-only pieces (5-second vol, learner, live blend) can't be checked
    until ~1,000 live rounds exist (~9 days at 96 rounds/day).
+
+---
+
+## 2026-12-19 11:00: lean against the last 15 minutes inside the market blend (NOT ADOPTED; off by default)
+
+This branch builds on the unmerged 2026-12-17 00:00 branch. All 138 tests pass (4 new). The baseline reproduced exactly:
+held-out Brier 0.10715, LL 0.32665, ECE 0.0086 (`--days 30 --end 2026-12-14 --variant current`).
+
+**Idea (new, not in the queue): short-horizon momentum / mean reversion.** This idea had never been tested. The spot
+gets a drift mu = k · (log return over the last L minutes) / L, applied over the time that drives the settlement
+average (`model.reversion_spot`).
+
+**Training only (held-out not used):**
+- Applied to the raw model, mean reversion makes it *worse* (L 15, k −0.5: Brier 0.10503 → 0.10725), and momentum (k > 0)
+  is worse too. So the coin price itself shows no usable drift.
+- Inside the market blend, it *helps*: k −0.5, L 15 gives Brier 0.10362 → 0.10340, LL 0.31732 → 0.31682, ECE 0.0083 → 0.0072.
+  Read: Kalshi's price slightly overreacts to the last ~15 minutes of movement, and the drifted model lets the blend lean
+  against that. Most of the gain is at 600 s left.
+- So it's implemented only where the blend applies (two-sided book). Elsewhere the raw model is unchanged.
+  New settings: `Config.blend_reversion` (k, 0 = off), `blend_reversion_min` (15). The bot reads the price 15 minutes
+  ago from its per-second feed history (`SpotState.price_at`). Backtest variant: `rev50`; it's also in `--grid`.
+- Grid L {10, 15, 20, 30} × k {−0.25 … −1.5}, 5-fold time-blocked CV with the blend refit in every fold:
+  CV Brier 0.10369 → 0.10351 and LL 0.31766 → 0.31703 at L 15, k −0.5 (k −0.75 is equal). L 10 and 20 give about half
+  of that. Per coin on training, BTC, ETH and XRP improve, and SOL is slightly worse (.10219 → .10227).
+
+**Held-out, scored once, before (current) → after (rev50, blend weights unchanged 0.22 / 0.79):**
+
+| | before | after |
+|---|---|---|
+| Brier | 0.10715 | **0.10701** |
+| Log loss | 0.32665 | **0.32636** |
+| ECE | 0.0086 | **0.0080** |
+| 600 s: Brier / LL / ECE | 0.19771 / 0.57866 / **0.0128** | **0.19715 / 0.57749** / 0.0153 |
+| 300 s | **0.13255 / 0.40655** / 0.0254 | 0.13256 / 0.40662 / **0.0226** |
+| 120 s | 0.06937 / 0.22382 / 0.0117 | **0.06935 / 0.22375 / 0.0108** |
+| 60 s | 0.02896 / **0.09755** / 0.0091 | 0.02896 / 0.09758 / 0.0091 |
+| BTC / ETH / SOL / XRP Brier | **.10698** / .10225 / .10979 / .10958 | .10699 / **.10215 / .10956 / .10931** |
+| quoted rows vs market alone (LL) | 0.38312 vs 0.38240 | 0.38279 vs 0.38240 |
+
+Bootstrap over the 855 held-out windows: rev50 is better in 79% of resamples on Brier and 74% on LL. The 600 s ECE
+change is noise (median +0.0005, 90% interval −0.0095 … +0.0098). At 600 s the blend now beats the market alone
+(Brier 0.19715 vs 0.19759), which no earlier change had managed. By the letter of the adoption rule, this passes.
+
+**Forward test (rounds 2026-12-14 → 12-19, nobody tuned on them; 473 rounds per coin, 7,568 evaluations):**
+`python -m tools.backtest --days 35 --end 2026-12-19 --since 2026-12-14 --compare current rev50`
+
+| forward | Brier | LL | ECE | 600 s Brier / LL / ECE |
+|---|---|---|---|---|
+| current | **0.09729** | **0.30282** | **0.0148** | **0.17719 / 0.52800 / 0.026** |
+| rev50 | 0.09735 | 0.30319 | 0.0174 | 0.17760 / 0.52976 / 0.037 |
+
+On the new days it is slightly worse: BTC and XRP got worse, ETH and SOL a hair better. Calibration with 10 minutes left
+loosened clearly (0.026 → 0.037). On these days the current blend already beats the market alone at 600 s
+(Brier 0.17719 vs 0.17751); rev50 falls behind it (0.17760).
+
+**Verdict: not adopted.** Held-out (Nov 21 – Dec 14) says yes, but the newest 5 days say no, with looser calibration at the
+horizon where the effect lives. A market-overreaction effect like this can come and go with the market makers' behaviour,
+so it needs more forward data before it trades real decisions. The code stays in place, switched off (`blend_reversion = 0`).
+
+**Your own data.** `bot.db` (`%LOCALAPPDATA%\KalshiBot\data`, read-only): still 196 rounds of snapshots, 13 feed-gap
+records, last snapshot 2026-12-14 17:01 UTC. No paper trading since then.
+
+**What this means for trading.** No change. Defaults and risk settings are exactly as on the 2026-12-17 00:00 branch.
+
+**Next ideas, ranked**
+1. **Forward re-test after ≥ 2 weeks of new rounds (from ~2026-12-28)**: `--since 2026-12-14 --compare current rev50 noshort`.
+   Adopt `rev50` only if forward Brier, LL *and* 600 s calibration all improve. Also try k −0.25 (half strength)
+   there, decided by CV on everything before Dec 14, not by the forward result.
+2. **Reversion as a blend feature instead of a model drift**: add `z = 15-min return / (σ·√900)` as a third term in the
+   blend's logit, fitted with `fit_blend`. It's one coefficient, fitted together with the blend weights rather than
+   on top of them, so it should be more stable across regimes.
+3. **Paper-trade to grow `bot.db`** (your call). The live-only pieces (5-second vol, learner, live blend) still can't be
+   checked until ~1,000 live rounds exist.

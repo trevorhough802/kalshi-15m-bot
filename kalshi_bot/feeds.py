@@ -52,6 +52,13 @@ class SpotState:
         else:
             self.secs.append((sec, value))
 
+    def price_at(self, ts: float, tol_s: float = 30.0) -> float | None:
+        """Last per-second price at or before `ts`, if it is no more than tol_s older than ts."""
+        for sec, p in reversed(self.secs):
+            if sec <= ts:
+                return p if ts - sec <= tol_s else None
+        return None
+
     def average_since(self, t0: float) -> tuple[float | None, float | None]:
         """(mean of samples since t0, timestamp of the first one)."""
         pts = [(t, p) for (t, p) in self.samples if t >= t0]

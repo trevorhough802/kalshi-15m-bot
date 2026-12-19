@@ -61,6 +61,10 @@ class Config:
     # whenever the self-learner is not active (it replaces the raw model as the fallback). (1.0, 0.0) = off.
     market_blend_model: float = 0.22
     market_blend_mid: float = 0.79
+    # Lean against the last blend_reversion_min minutes of price movement inside the market blend
+    # (model.reversion_spot; two-sided book only, the raw model is unchanged). 0.0 = off.
+    blend_reversion: float = 0.0
+    blend_reversion_min: int = 15
     fee_rate: float = 0.07                 # Kalshi quadratic taker fee coefficient
 
     # --- entry rules

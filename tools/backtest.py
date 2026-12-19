@@ -40,7 +40,7 @@ if ROOT not in sys.path:
 from kalshi_bot import learner  # noqa: E402
 from kalshi_bot.config import DEFAULT_SERIES, Config  # noqa: E402
 from kalshi_bot.ledger import gap_mean  # noqa: E402
-from kalshi_bot.model import horizon_vol_scale, market_blend, prob_yes  # noqa: E402
+from kalshi_bot.model import horizon_vol_scale, market_blend, prob_yes, reversion_spot  # noqa: E402
 from kalshi_bot.spot import blended_sigma  # noqa: E402
 
 KALSHI = "https://api.elections.kalshi.com/trade-api/v2"
@@ -293,6 +293,8 @@ class Params:
     basis_prior_n: float = Config.basis_prior_n
     market_blend_model: float = Config.market_blend_model   # static market blend (two-sided book only)
     market_blend_mid: float = Config.market_blend_mid
+    blend_reversion: float = Config.blend_reversion     # mean-reversion drift fed into the blend (quoted rows only)
+    blend_reversion_min: int = Config.blend_reversion_min
     extra: dict = field(default_factory=dict)
 
 
@@ -315,6 +317,10 @@ def predict(r: Row, bars: dict[str, Series1m], p: Params) -> float:
     if p.learn_basis:
         spot /= 1 + s.learned_bias(r.close_ts - r.tau, p.basis_window, p.basis_prior_n,
                                        halflife=p.basis_halflife) * 1e-4
+    L = p.blend_reversion_min
+    if p.blend_reversion and r.mid is not None and r.idx >= L:   # as the bot: only where the blend applies
+        past = s.closes[r.idx - L] * spot / r.spot               # same feed-gap correction as spot
+        spot = reversion_spot(spot, past, 60.0 * L, p.blend_reversion, float(r.tau))
     return prob_yes(spot, r.strike, float(r.tau), sigma, None, p.basis_bps, tail_df=p.tail_df)
 
 
@@ -511,6 +517,8 @@ VARIANTS = {
     "blend": Params(market_blend_model=0.22, market_blend_mid=0.79),   # 2026-12-14 18:00 fit (training split)
     "gaphl10": Params(basis_halflife=10.0),               # 2026-12-14 23:00 test: faster feed gap (not adopted)
     "range50": Params(vol_range_weight=0.5),              # 2026-12-16 23:00 test: half candle-range vol (not adopted)
+    "norev": Params(blend_reversion=0.0),                 # before 2026-12-19 11:00 (no reversion in the blend)
+    "rev50": Params(blend_reversion=-0.5),                # 2026-12-19 11:00 test: 15-min mean reversion in the blend
 }
 
 
@@ -568,7 +576,8 @@ def main(argv=None) -> None:
                            ("basis_window", (10, 25, 50, 100, 200, 400, 800)),
                            ("basis_prior_n", (0.0, 5.0, 10.0, 25.0, 50.0)),
                            ("basis_halflife", (0.0, 10.0, 25.0, 50.0, 100.0)),
-                           ("vol_range_weight", (0.0, 0.25, 0.5, 0.75, 1.0))):
+                           ("vol_range_weight", (0.0, 0.25, 0.5, 0.75, 1.0)),
+                           ("blend_reversion", (0.0, -0.25, -0.5, -0.75, -1.0))):
             for v, b, ll in grid(train, bars, base, name, vals):
                 print(f"train {name}={v:<5}  Brier {b:.5f}  LL {ll:.5f}")
         return
