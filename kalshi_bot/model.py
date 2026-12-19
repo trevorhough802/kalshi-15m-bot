@@ -28,17 +28,35 @@ def norm_cdf(x: float) -> float:
     return 0.5 * math.erfc(-x / math.sqrt(2.0))
 
 
+def t4_cdf(x: float) -> float:
+    """CDF of a Student-t distribution with 4 degrees of freedom (closed form)."""
+    u = 1.0 + x * x / 4.0
+    return 0.5 + 0.375 * x / math.sqrt(u) * (1.0 - x * x / (12.0 * u))
+
+
+def unit_t4_cdf(z: float) -> float:
+    """CDF of a fat-tailed (t4) variable rescaled to unit variance, like a standard normal."""
+    return t4_cdf(z * math.sqrt(2.0))
+
+
 def prob_yes(spot: float, strike: float, tau_s: float, sigma_per_s: float,
              realized_avg: float | None = None, basis_bps: float = 2.0,
-             realized_n: float | None = None) -> float:
+             realized_n: float | None = None, fat_tails: bool = False) -> float:
     """P(settlement average >= strike).
 
     realized_avg / realized_n: average and number of seconds of the settlement
     minute already observed (n defaults to 60 - tau).
+    fat_tails: use a unit-variance Student-t (4 df) instead of a normal for the part of the
+    path before averaging starts (returns are fat-tailed; backtested on held-out data).
+    Once part of the settlement minute is known the average is closer to normal, so the
+    normal is kept there.
     """
+    cdf = norm_cdf
     tau = max(tau_s, 0.0)
     var_spot = (sigma_per_s * spot) ** 2
     if tau > AVG_WINDOW_S or realized_avg is None:
+        if fat_tails:
+            cdf = unit_t4_cdf
         mean = spot
         var = var_spot * (max(tau - AVG_WINDOW_S, 0.0) + min(tau, AVG_WINDOW_S) / 3.0)
     else:
@@ -49,7 +67,7 @@ def prob_yes(spot: float, strike: float, tau_s: float, sigma_per_s: float,
     var += (basis_bps * 1e-4 * spot) ** 2
     if var <= 0:
         return 1.0 if mean >= strike else 0.0
-    return 1.0 - norm_cdf((strike - mean) / math.sqrt(var))
+    return 1.0 - cdf((strike - mean) / math.sqrt(var))
 
 
 def taker_fee(price: float, count: int, fee_rate: float = 0.07) -> float:
